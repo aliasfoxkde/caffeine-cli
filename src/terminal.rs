@@ -1,3 +1,4 @@
+use crate::cancellation::CancellationToken;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -7,10 +8,18 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn run(command: &str) -> Result<String, String> {
-    run_with_timeout(command, COMMAND_TIMEOUT)
+    run_cancellable(command, &CancellationToken::new())
 }
 
-fn run_with_timeout(command: &str, timeout: Duration) -> Result<String, String> {
+pub fn run_cancellable(command: &str, cancellation: &CancellationToken) -> Result<String, String> {
+    run_with_timeout(command, COMMAND_TIMEOUT, cancellation)
+}
+
+fn run_with_timeout(
+    command: &str,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<String, String> {
     #[cfg(windows)]
     let mut command_process = Command::new("cmd");
     #[cfg(windows)]
@@ -34,9 +43,16 @@ fn run_with_timeout(command: &str, timeout: Duration) -> Result<String, String> 
     let stdout_reader = thread::spawn(move || read_bounded(stdout));
     let stderr_reader = thread::spawn(move || read_bounded(stderr));
     let deadline = Instant::now() + timeout;
+    let mut cancelled = false;
     let wait_result = loop {
         match child.try_wait() {
             Ok(Some(_)) => break Ok(false),
+            Ok(None) if cancellation.is_cancelled() => {
+                cancelled = true;
+                terminate_tree(child.id());
+                let _ = child.wait();
+                break Ok(false);
+            }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 terminate_tree(child.id());
@@ -59,6 +75,9 @@ fn run_with_timeout(command: &str, timeout: Duration) -> Result<String, String> 
         .map_err(|_| "terminal stderr reader failed")?
         .map_err(|error| format!("terminal stderr read failed: {error}"))?;
     let timed_out = wait_result?;
+    if cancelled {
+        return Err("operation cancelled".to_owned());
+    }
     let status = child
         .try_wait()
         .map_err(|error| format!("could not read terminal exit status: {error}"))?;
@@ -140,9 +159,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn timeout_terminates_the_shell_process_group() {
-        let output =
-            super::run_with_timeout("sleep 30 & wait", std::time::Duration::from_millis(100))
-                .unwrap();
+        let output = super::run_with_timeout(
+            "sleep 30 & wait",
+            std::time::Duration::from_millis(100),
+            &super::CancellationToken::new(),
+        )
+        .unwrap();
         assert!(output.contains("command timed out"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_terminates_the_shell_process_group() {
+        let cancellation = super::CancellationToken::new();
+        let signal = cancellation.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            signal.cancel();
+        });
+        let result = super::run_cancellable("sleep 30 & wait", &cancellation);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap_err(), "operation cancelled");
     }
 }

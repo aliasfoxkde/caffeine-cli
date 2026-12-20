@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod atomic_file;
+pub mod cancellation;
 pub mod chat_store;
 pub mod cli;
 pub mod commands;

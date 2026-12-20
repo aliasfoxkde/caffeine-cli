@@ -1,3 +1,4 @@
+use crate::cancellation::CancellationToken;
 use crate::config::Snapshot;
 use crate::paths::Paths;
 use crate::provider::{FailureKind, Provider, ProviderError};
@@ -53,7 +54,18 @@ pub struct TurnRequest<'a> {
     pub allow_tools: bool,
 }
 
-pub fn run_turn<F>(request: TurnRequest<'_>, mut emit: F) -> Result<TurnResult, ProviderError>
+pub fn run_turn<F>(request: TurnRequest<'_>, emit: F) -> Result<TurnResult, ProviderError>
+where
+    F: FnMut(TurnEvent),
+{
+    run_turn_with_cancellation(request, &CancellationToken::new(), emit)
+}
+
+pub fn run_turn_with_cancellation<F>(
+    request: TurnRequest<'_>,
+    cancellation: &CancellationToken,
+    mut emit: F,
+) -> Result<TurnResult, ProviderError>
 where
     F: FnMut(TurnEvent),
 {
@@ -98,11 +110,15 @@ where
     let mut tool_calls_run = 0;
     let mut completed = false;
     for round in 0..=TOOL_ROUND_LIMIT {
-        let reply = selected_provider.chat_completions(
+        if cancellation.is_cancelled() {
+            return Err(crate::provider::cancelled_error());
+        }
+        let reply = selected_provider.chat_completions_cancellable(
             model,
             messages,
             &tools,
             &snapshot.environment,
+            cancellation,
             |text| emit(TurnEvent::TextDelta(text.to_owned())),
             || {},
         )?;
@@ -142,7 +158,23 @@ where
                 id: id.clone(),
                 name: name.clone(),
             });
-            let result = invoke_tool(&name, function.and_then(|value| value.get("arguments")));
+            let result = match invoke_tool_cancellable(
+                &name,
+                function.and_then(|value| value.get("arguments")),
+                cancellation,
+            ) {
+                Ok(result) => result,
+                Err(error) if error.kind == FailureKind::Cancelled => {
+                    messages.pop();
+                    emit(TurnEvent::ToolResult {
+                        id,
+                        name,
+                        result: "[cancelled; process tree terminated]".to_owned(),
+                    });
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             emit(TurnEvent::ToolResult {
                 id: id.clone(),
                 name,
@@ -179,23 +211,40 @@ fn terminal_schema() -> Vec<Value> {
 }
 
 fn invoke_tool(name: &str, arguments: Option<&Value>) -> String {
+    invoke_tool_cancellable(name, arguments, &CancellationToken::new())
+        .unwrap_or_else(|error| format!("Error: {error}"))
+}
+
+fn invoke_tool_cancellable(
+    name: &str,
+    arguments: Option<&Value>,
+    cancellation: &CancellationToken,
+) -> Result<String, ProviderError> {
     if name != "terminal" {
-        return format!("Error: unknown tool {name:?}; available tool: terminal");
+        return Ok(format!(
+            "Error: unknown tool {name:?}; available tool: terminal"
+        ));
     }
     let args: Value = match arguments.and_then(Value::as_str).unwrap_or("{}").parse() {
         Ok(args) => args,
-        Err(_) => return "Error: tool arguments must be a JSON object".to_owned(),
+        Err(_) => return Ok("Error: tool arguments must be a JSON object".to_owned()),
     };
     let Some(command) = args.get("command").and_then(Value::as_str) else {
-        return "Error: terminal requires a string `command`".to_owned();
+        return Ok("Error: terminal requires a string `command`".to_owned());
     };
     if command.len() > 64 * 1024 {
-        return "Error: terminal command exceeded the 64 KiB limit".to_owned();
+        return Ok("Error: terminal command exceeded the 64 KiB limit".to_owned());
     }
-    match crate::terminal::run(command) {
-        Ok(result) => result,
-        Err(error) => format!("Error: {error}"),
-    }
+    crate::terminal::run_cancellable(command, cancellation).map_err(|error| {
+        if cancellation.is_cancelled() {
+            crate::provider::cancelled_error()
+        } else {
+            ProviderError {
+                kind: FailureKind::Permanent,
+                message: error,
+            }
+        }
+    })
 }
 
 fn merge_usage(total: &mut Value, next: &Value) {

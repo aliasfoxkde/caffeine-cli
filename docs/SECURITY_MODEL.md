@@ -31,7 +31,7 @@ Cargo dependencies are locked. Review dependency alerts and CodeQL findings befo
 
 ## Known limits
 
-- Chat create/resume/list/clear/export and persistent turns are implemented, but cancellation, native plugin execution, local API/ACP, MCP authorization beyond the local stdio process boundary, and remote authentication are incomplete. CLI terminal tool access is explicitly enabled per invocation and MCP cannot grant it.
+- Chat create/resume/list/clear/export and persistent turns are implemented. CLI ask/chat Ctrl-C interrupts provider I/O and terminates an active granted terminal process tree; MCP request cancellation, graceful shutdown, native plugin execution, local API/ACP, MCP authorization beyond the local stdio process boundary, and remote authentication are incomplete. CLI terminal tool access is explicitly enabled per invocation and MCP cannot grant it.
 - Config supports JSON settings and bounded personal `.env` management; full Python configuration/dialog parity remains incomplete. JSON redaction is key-name based, while `.env` output always redacts values. Do not treat either as a substitute for keeping secrets out of logs and fixtures.
 - The Linux binary dynamically links to glibc and libgcc. Other platforms have not been validated yet.
 - The published binary predates the current Rust behavior and is not signed with a separate project-controlled signing key.

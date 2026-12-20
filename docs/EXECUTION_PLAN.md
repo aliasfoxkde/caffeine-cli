@@ -10,9 +10,9 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 
 - Native commands: `--version`, `help`, `status`, `provider`, `model`, `models`, `config`, stateless `ask`, persistent `chat`, `mcp`, and `pipe --check`.
 - `chat` and bare `caffeine` start an interactive session; `caffeine chat <id>` resumes it. Messages are stored as bounded JSONL with atomic replacement and restrictive Unix permissions. Shell access requires the per-invocation `--tools` grant.
-- MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. The local API, ACP, cancellation, full Python command parity, and executable plugin system remain incomplete. Global JSON config inspection and personal-layer writes are implemented. The current worktree adds bounded stdin-only personal `.env` management; validation is pending.
+- MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. CLI ask/chat cancellation is under implementation and validation; MCP cancellation, local API, ACP, full Python command parity, and executable plugin system remain incomplete. Global JSON config inspection and personal-layer writes are implemented.
 - Phase 1 is merged in `db366ed`; phase 2 create/resume and chat management are merged in `7f6c739` and `863f741`. The `native-chat-locking` branch adds exclusive per-chat process locks; local Harness validation passed 35 library and 14 process/parity tests plus format, Clippy, and release build.
-- The local `caffeine` install points to the verified `main` binary at `~/.local/share/caffeine-cli/releases/local-isolated-chat-20261218/`; `caffeine-prior-main` preserves the previous installed binary, earlier builds remain available by versioned path and aliases, and `caffeine-previous` retains the official release binary. Python `a0lite` was not replaced.
+- The current `caffeine` symlink points to the Dec 18 `local-isolated-chat` binary, which reports ready but does not support current `provider`, `model`, or `config` commands. The installed binary is stale and must be replaced with a tested build from current source; do not overwrite the Python `a0lite` installation or its state.
 - Existing checks and release facts are maintained in [QUALITY_PLAN.md](QUALITY_PLAN.md). Re-read CI and GitHub state before release actions.
 
 ## Phase 0 — Land the verified baseline
@@ -23,7 +23,7 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 - [x] Require green Rust, Python 3.12/3.13, CodeQL, dependency review, and workflow lint checks.
 - [x] Merge the security/release baseline; preserve the current public release and installed Python command.
 - [ ] Build the next release as a draft from the merged source; inspect Linux binary, DEB, Windows, macOS, checksums, notes, and provenance before publishing.
-- [x] Verify installed `caffeine` uses the new binary and the prior binary remains available as `caffeine-previous`; leave `a0lite` and its state untouched.
+- [ ] Install a validated current-source binary under a new versioned path, then atomically move the `caffeine` symlink and retain the old binary for comparison; leave `a0lite` and its state untouched.
 
 ### Exit gate
 
@@ -54,7 +54,7 @@ An explicitly granted `caffeine ask --tools ...` can complete a provider → ter
 - [x] Add chat list, clear, and export commands with stable IDs and bounded outputs.
 - [x] Persist system/user/assistant/tool messages without credentials, hidden reasoning, or environment values; provider/model/timestamp/usage metadata is pending.
 - [x] Verify bare native startup, cross-process resume, persisted transcript, chat listing/export/clear, corrupted-history deletion, exclusive locking, permissions, formatting, tests, Clippy, and release build through backend-fixed Harness.
-- [ ] Add cancellation and shutdown handling; persist a consistent incomplete-turn state and report whether a tool may still be running.
+- [~] Add cancellation and shutdown handling; CLI Ctrl-C now cancels provider I/O and terminates active granted terminal process trees. Verify the slice; MCP cancellation and graceful shutdown remain open.
 - [x] Prevent concurrent opens/clears of the same chat with an OS-level exclusive lock; separate chat IDs remain independent.
 - [x] Persist bounded `--config` overrides as a private per-chat layer for new `--isolated` chats; resume merges that saved layer before process-local launch overrides.
 - [~] Port command aliases and argument normalization from the Python registry; preserve output shape where AI automation depends on it. `?`, `new`, `exit`, and `quit` paths are implemented; the registry and remaining commands are open.
