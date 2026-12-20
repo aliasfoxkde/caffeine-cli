@@ -9,7 +9,7 @@ Native Caffeine-cli runtime, developed alongside the retained Python A0 Lite beh
 - `lib.rs` exposes Rust runtime modules. The Cargo package is `caffeine-cli`, library crate `caffeine_cli`, executable `caffeine`.
 - `cli.rs` owns launch argument parsing, command alias normalization, session target selection and launch configuration.
 - `commands.rs` owns the current bounded command catalog and human/JSON help, including native provider/model selection and provider model discovery. Entries describe supported behavior only; a future trusted extension loader may add entries.
-- `config.rs` owns nested JSON merge, bounded `.env` syntax parsing and variable resolution, plus atomic multi-setting writes.
+- `config.rs` owns nested JSON merge, bounded `.env` parsing/secret writes and variable resolution, plus atomic multi-setting writes.
 - `atomic_file.rs` owns private same-directory atomic replacement for persistent native settings and chat files.
 - `paths.rs` owns config-root resolution, project trust filtering and personal-root mapping.
 - `plugins.rs` owns read-only plugin discovery, bounded manifest parsing, capability validation, and unknown-field preservation.
@@ -42,6 +42,7 @@ Native Caffeine-cli runtime, developed alongside the retained Python A0 Lite beh
 - `status [--json]` reports implemented and unavailable capabilities without probing the network or exposing configuration values.
 - `mcp` runs MCP 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake over bounded JSON-RPC stdio frames. It exposes status, model listing, and prompt-only `ask`; MCP calls cannot grant terminal execution. The adapter calls the shared turn service in-process, caps ask output at 2 MiB, and inherits the provider's 10-minute request timeout. Cancellation is not implemented. Keep protocol stdout limited to JSON-RPC responses.
 - `config show|get|set|forget` reads the merged trusted settings snapshot with secret fields redacted and writes only to the personal config layer. Writes are JSON Pointer based, locked, bounded to 1 MiB, atomic, and private; array indexes follow JSON Pointer syntax.
+- `config env show|get|forget` reads the personal `.env` layer and always redacts values. `config env set <name> --stdin` accepts one UTF-8 line up to 64 KiB, validates the variable name, preserves unrelated lines, and writes under the same config-root lock with atomic private replacement.
 - The provider client is blocking and must run off an async executor. It reuses one pooled HTTP client, performs no automatic retries, caps error bodies at 500 bytes and model bodies/SSE lines at 8 MiB, and redacts configured secrets from provider error text.
 - AI/automation adapters use bounded machine-readable events and the shared runtime; do not add unbounded transcript dumps to default responses.
 - Gate platform claims on the actual capability matrix. Mobile/WASM clients do not claim local shell parity.

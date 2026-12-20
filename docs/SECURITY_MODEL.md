@@ -7,7 +7,7 @@ This document describes verified runtime boundaries and remaining security work.
 - Provider settings are loaded into a process-local snapshot. Inherited environment variables override `.env` values. Values are not printed by `models`; provider errors redact configured keys and headers.
 - Chat histories are bounded, stored separately under `CAFFEINE_HOME`, and protected by per-chat exclusive process locks; an active chat cannot be resumed or deleted concurrently.
 - Isolated chat overrides are capped at 1 MiB and written as private `config.json` files inside the chat directory. Values are JSON configuration, not transcript messages, and are not emitted in events.
-- `config show` and `config get` redact likely secret fields. `config set` and `config forget` write only the personal config layer, under an exclusive file lock, with a 1 MiB input/output cap, atomic replacement, and private Unix permissions. `.env` values are not displayed or modified by these commands.
+- `config show` and `config get` redact likely secret fields. JSON `config set`/`forget` write only the personal config layer. `config env set <name> --stdin` writes personal `.env` values without placing them in process arguments; `env show`/`get` redact all values. Both use locked atomic writes, bounded files, and private Unix permissions.
 - Native model discovery is read-only and limited to the configured OpenAI-compatible chat API. `ask` is stateless; `chat` persists bounded conversation messages under the separate native state home.
 - Project config and instruction files are included only when the project trust snapshot allows them. Plugin manifests are parsed as bounded data; Rust does not execute plugins.
 - The retained Python reference can execute terminal tools and Python extensions when invoked directly as `a0lite`; it is not launched by the Caffeine binary. Treat it as a fully capable local agent and only run it in workspaces and with credentials you trust.
@@ -32,7 +32,7 @@ Cargo dependencies are locked. Review dependency alerts and CodeQL findings befo
 ## Known limits
 
 - Chat create/resume/list/clear/export and persistent turns are implemented, but cancellation, native plugin execution, local API/ACP, MCP authorization beyond the local stdio process boundary, and remote authentication are incomplete. CLI terminal tool access is explicitly enabled per invocation and MCP cannot grant it.
-- Config operations support JSON settings only; they do not manage `.env` values or reproduce every Python configuration command. Secret redaction is key-name based and should not be treated as a substitute for keeping secrets out of config output.
+- Config supports JSON settings and bounded personal `.env` management; full Python configuration/dialog parity remains incomplete. JSON redaction is key-name based, while `.env` output always redacts values. Do not treat either as a substitute for keeping secrets out of logs and fixtures.
 - The Linux binary dynamically links to glibc and libgcc. Other platforms have not been validated yet.
 - The published binary predates the current Rust behavior and is not signed with a separate project-controlled signing key.
 - The separately invoked Python reference has a broader capability surface than the native runtime; this project does not sandbox it, and Caffeine never starts it.

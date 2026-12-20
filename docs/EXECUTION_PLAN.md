@@ -8,9 +8,9 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 
 ## Current verified baseline
 
-- Native commands: `--version`, `help`, `status`, `models`, `config show|get|set|forget`, stateless `ask`, persistent `chat`, and `pipe --check`.
+- Native commands: `--version`, `help`, `status`, `provider`, `model`, `models`, `config`, stateless `ask`, persistent `chat`, `mcp`, and `pipe --check`.
 - `chat` and bare `caffeine` start an interactive session; `caffeine chat <id>` resumes it. Messages are stored as bounded JSONL with atomic replacement and restrictive Unix permissions. Shell access requires the per-invocation `--tools` grant.
-- MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. The local API, ACP, cancellation, full Python command parity, and executable plugin system remain incomplete. Global JSON config inspection and personal-layer writes are implemented; `.env` management remains incomplete.
+- MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. The local API, ACP, cancellation, full Python command parity, and executable plugin system remain incomplete. Global JSON config inspection and personal-layer writes are implemented. The current worktree adds bounded stdin-only personal `.env` management; validation is pending.
 - Phase 1 is merged in `db366ed`; phase 2 create/resume and chat management are merged in `7f6c739` and `863f741`. The `native-chat-locking` branch adds exclusive per-chat process locks; local Harness validation passed 35 library and 14 process/parity tests plus format, Clippy, and release build.
 - The local `caffeine` install points to the verified `main` binary at `~/.local/share/caffeine-cli/releases/local-isolated-chat-20261218/`; `caffeine-prior-main` preserves the previous installed binary, earlier builds remain available by versioned path and aliases, and `caffeine-previous` retains the official release binary. Python `a0lite` was not replaced.
 - Existing checks and release facts are maintained in [QUALITY_PLAN.md](QUALITY_PLAN.md). Re-read CI and GitHub state before release actions.
@@ -57,7 +57,7 @@ An explicitly granted `caffeine ask --tools ...` can complete a provider → ter
 - [ ] Add cancellation and shutdown handling; persist a consistent incomplete-turn state and report whether a tool may still be running.
 - [x] Prevent concurrent opens/clears of the same chat with an OS-level exclusive lock; separate chat IDs remain independent.
 - [x] Persist bounded `--config` overrides as a private per-chat layer for new `--isolated` chats; resume merges that saved layer before process-local launch overrides.
-- [ ] Port command aliases and argument normalization from the Python registry; preserve output shape where AI automation depends on it.
+- [~] Port command aliases and argument normalization from the Python registry; preserve output shape where AI automation depends on it. `?`, `new`, `exit`, and `quit` paths are implemented; the registry and remaining commands are open.
 - [ ] Differential-test create, resume, clear, malformed history, permission failure, interrupted writes, and parallel chat behavior against the Python oracle.
 
 ### Exit gate
@@ -99,7 +99,7 @@ CLI and MCP can execute the same fixture task and return equivalent typed outcom
 
 ### Tasks
 
-- [ ] Finish config precedence, trust roots, `.env` parsing, variable expansion, per-chat overrides, write/forget behavior, atomicity, and permissions.
+- [~] Finish config precedence, trust roots, `.env` parsing, variable expansion, per-chat overrides, write/forget behavior, atomicity, and permissions. Personal `.env` values now have bounded stdin-only set, redacted show/get, forget, locked atomic writes, and strict variable names. Exact Python setter byte parity and adversarial name/value/permission/symlink cases are covered. PR #37 CI passed Rust formatting, tests, Clippy, rustdoc, Python 3.12/3.13, and Windows path contracts; local Harness jobs remain queued behind the shared Cargo lease.
 - [ ] Load enabled extensions once from trusted roots at startup; validate schema, version, source hash, and nearest-root precedence.
 - [ ] Support declarative prompt, format, and routing rules without executing arbitrary code.
 - [ ] Build a conversion inspector for Python plugins: inventory hooks/capabilities, identify supported declarative equivalents, and emit an explicit manual-review report for unsupported behavior.

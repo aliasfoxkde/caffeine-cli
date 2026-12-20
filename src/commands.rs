@@ -44,6 +44,7 @@ const COMMANDS: &[CommandInfo] = &[
             "get <json-pointer>",
             "set <json-pointer> <json-value>",
             "forget <json-pointer>",
+            "env show|get <name>|set <name> --stdin|forget <name>",
         ],
         summary: "Inspect redacted settings or atomically update a personal config layer.",
         status: "implemented",

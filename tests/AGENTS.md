@@ -7,7 +7,7 @@ Contract tests for the Python reference and the Rust parity boundary. Python mod
 ## Local Contracts
 
 - Python contract tests use standard library `unittest` and never reach the network. Rust provider tests may use a loopback-only HTTP fixture; no test contacts an external service. Keep the opt-in Docker benchmarks outside test discovery.
-- Rust unit and parity tests run through the Cargo Harness profiles; parity subprocesses use a temporary `HOME`, `CAFFEINE_HOME`, and `A0LITE_HOME` and make no network requests. Native config process tests verify persisted writes, file privacy, and secret redaction.
+- Rust unit and parity tests run through the Cargo Harness profiles; parity subprocesses use a temporary `HOME`, `CAFFEINE_HOME`, and `A0LITE_HOME` and make no network requests. Native config process tests verify persisted JSON and `.env` writes, file privacy, and secret redaction; credential fixtures must be synthetic and passed through stdin.
 - The Windows CI job runs the platform-specific drive-anchor contract for mirrored personal config paths.
 - Set `HOME` to the temporary home when testing shared skills so `~/.agents/skills` stays isolated.
 - `tests/__init__.py` puts `a0lite/` on the import path, so the tests import `core` and `extensions` as A0 Lite does; they are therefore run from the repository with `-t .`.

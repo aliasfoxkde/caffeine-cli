@@ -30,12 +30,125 @@ pub fn parse_env(text: &str, source: &str) -> Result<BTreeMap<String, String>, S
         if name.is_empty() || name.starts_with('#') {
             continue;
         }
-        values.insert(
-            name.to_owned(),
-            value.trim().trim_matches(['"', '\'']).to_owned(),
-        );
+        values.insert(name.to_owned(), parse_env_value(value));
     }
     Ok(values)
+}
+
+fn parse_env_value(value: &str) -> String {
+    value.trim().trim_matches(['"', '\'']).to_owned()
+}
+
+pub fn read_env(root: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = root.join(".env");
+    let Some(contents) = read_env_file(&path)? else {
+        return Ok(BTreeMap::new());
+    };
+    parse_env(&contents, &path.display().to_string())
+}
+
+pub fn set_env_value(root: &Path, name: &str, value: &str) -> Result<(), String> {
+    validate_env_name(name)?;
+    if value.len() > 64 * 1024
+        || value
+            .chars()
+            .any(|character| matches!(character, '\0' | '\n' | '\r'))
+    {
+        return Err("environment value must be one line and at most 64 KiB".to_owned());
+    }
+    let _lock = lock_config_root(root)?;
+    let path = root.join(".env");
+    let contents = read_env_file(&path)?.unwrap_or_default();
+    let mut lines = contents
+        .lines()
+        .filter(|line| env_assignment_name(line) != Some(name))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    lines.push(format!("{name}={value}"));
+    let output = format!("{}\n", lines.join("\n"));
+    if output.len() > 1024 * 1024 {
+        return Err("environment file exceeds the 1 MiB limit".to_owned());
+    }
+    crate::atomic_file::write(&path, output.as_bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn forget_env_value(root: &Path, name: &str) -> Result<bool, String> {
+    validate_env_name(name)?;
+    let _lock = lock_config_root(root)?;
+    let path = root.join(".env");
+    let Some(contents) = read_env_file(&path)? else {
+        return Ok(false);
+    };
+    let mut removed = false;
+    let lines = contents
+        .lines()
+        .filter(|line| {
+            let keep = env_assignment_name(line) != Some(name);
+            removed |= !keep;
+            keep
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if !removed {
+        return Ok(false);
+    }
+    let output = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    crate::atomic_file::write(&path, output.as_bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(true)
+}
+
+fn env_assignment_name(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let name = line.split_once('=')?.0.trim();
+    (!name.is_empty() && !name.starts_with('#')).then_some(name)
+}
+
+fn validate_env_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let first = chars.next();
+    if name.len() > 255
+        || !first.is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
+        || !chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
+    {
+        return Err("environment name must match [A-Za-z_][A-Za-z0-9_]*".to_owned());
+    }
+    Ok(())
+}
+
+fn read_env_file(path: &Path) -> Result<Option<String>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    if metadata.len() > 1024 * 1024 {
+        return Err(format!("{} exceeds the 1 MiB limit", path.display()));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    fs::File::open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err(format!("{} exceeds the 1 MiB limit", path.display()));
+    }
+    let contents =
+        String::from_utf8(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    if contents.contains('\0') {
+        return Err(format!("Invalid environment in {}", path.display()));
+    }
+    Ok(Some(contents))
 }
 
 pub fn resolve(value: &str, environment: &BTreeMap<String, String>) -> String {
@@ -423,7 +536,57 @@ mod tests {
         assert_eq!(values["EMPTY"], "");
         assert_eq!(resolve("$KEY", &values), "secret value");
         assert_eq!(resolve("literal", &values), "literal");
+        assert_eq!(
+            parse_env("QUOTED=\"a\"b\"\n", ".env").unwrap()["QUOTED"],
+            "a\"b"
+        );
         assert!(parse_env("BAD=\0VALUE", ".env").is_err());
+    }
+
+    #[test]
+    fn personal_environment_writes_are_bounded_redacted_and_preserve_other_lines() {
+        let temp = TempDir::new();
+        let root = temp.0.join("personal");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(".env");
+        fs::write(
+            &path,
+            "# keep this comment\nexport TOKEN=old\nOTHER=one\nTOKEN=duplicate\n",
+        )
+        .unwrap();
+
+        set_env_value(&root, "TOKEN", "  secret value  ").unwrap();
+        assert_eq!(read_env(&root).unwrap()["TOKEN"], "secret value");
+        assert_eq!(read_env(&root).unwrap()["OTHER"], "one");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# keep this comment\nOTHER=one\n"));
+        assert!(text.ends_with("TOKEN=  secret value  \n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        set_env_value(&root, "TOKEN", "\"quoted\"").unwrap();
+        assert_eq!(read_env(&root).unwrap()["TOKEN"], "quoted");
+        assert!(set_env_value(&root, "BAD-NAME", "value").is_err());
+        assert!(set_env_value(&root, "TOKEN", "two\nlines").is_err());
+        assert!(forget_env_value(&root, "TOKEN").unwrap());
+        assert_eq!(
+            read_env(&root).unwrap(),
+            BTreeMap::from([("OTHER".to_owned(), "one".to_owned())])
+        );
+        #[cfg(unix)]
+        {
+            let outside = temp.0.join("outside.env");
+            fs::write(&outside, "TOKEN=outside\n").unwrap();
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(outside, &path).unwrap();
+            assert!(set_env_value(&root, "TOKEN", "new").is_err());
+        }
     }
 
     #[test]

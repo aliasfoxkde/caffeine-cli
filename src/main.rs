@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 
 #[derive(Clone, Copy)]
@@ -98,6 +98,9 @@ fn config_command(args: &[String]) -> Option<ExitCode> {
     if args.first().map(String::as_str) != Some("config") {
         return None;
     }
+    if args.get(1).map(String::as_str) == Some("env") {
+        return Some(config_env_command(&args[2..]));
+    }
     let output = ErrorOutput::Json;
     let Some(action) = args.get(1).map(String::as_str) else {
         return Some(fail(
@@ -183,6 +186,106 @@ fn config_command(args: &[String]) -> Option<ExitCode> {
             2,
         )),
     }
+}
+
+fn config_env_command(args: &[String]) -> ExitCode {
+    let output = ErrorOutput::Json;
+    let Some(action) = args.first().map(String::as_str) else {
+        return fail(
+            "invalid_arguments",
+            "usage: caffeine config env show | get <name> | set <name> --stdin | forget <name>",
+            false,
+            output,
+            2,
+        );
+    };
+    let root = match config_write_root() {
+        Ok(root) => root,
+        Err(error) => return fail("config_error", &error, false, output, 1),
+    };
+    match action {
+        "show" if args.len() == 1 => {
+            let values = match caffeine_cli::config::read_env(&root) {
+                Ok(values) => values,
+                Err(error) => return fail("config_read_error", &error, false, output, 1),
+            };
+            let redacted = values
+                .keys()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        serde_json::Value::String("[redacted]".to_owned()),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            println!("{}", serde_json::json!({"environment":redacted}));
+            ExitCode::SUCCESS
+        }
+        "get" if args.len() == 2 => {
+            let values = match caffeine_cli::config::read_env(&root) {
+                Ok(values) => values,
+                Err(error) => return fail("config_read_error", &error, false, output, 1),
+            };
+            let result = if values.contains_key(&args[1]) {
+                serde_json::json!({"found":true,"value":"[redacted]"})
+            } else {
+                serde_json::json!({"found":false})
+            };
+            println!("{result}");
+            ExitCode::SUCCESS
+        }
+        "set" if args.len() == 3 && args[2] == "--stdin" => {
+            let value = match read_secret_stdin() {
+                Ok(value) => value,
+                Err(error) => return fail("invalid_environment_value", &error, false, output, 2),
+            };
+            if let Err(error) = caffeine_cli::config::set_env_value(&root, &args[1], &value) {
+                return fail("environment_write_error", &error, false, output, 1);
+            }
+            println!("{}", serde_json::json!({"ok":true,"name":args[1]}));
+            ExitCode::SUCCESS
+        }
+        "forget" if args.len() == 2 => {
+            let removed = match caffeine_cli::config::forget_env_value(&root, &args[1]) {
+                Ok(removed) => removed,
+                Err(error) => return fail("environment_write_error", &error, false, output, 1),
+            };
+            println!(
+                "{}",
+                serde_json::json!({"ok":true,"removed":removed,"name":args[1]})
+            );
+            ExitCode::SUCCESS
+        }
+        _ => fail(
+            "invalid_arguments",
+            "usage: caffeine config env show | get <name> | set <name> --stdin | forget <name>",
+            false,
+            output,
+            2,
+        ),
+    }
+}
+
+fn read_secret_stdin() -> Result<String, String> {
+    let stdin = io::stdin();
+    let mut input = stdin.lock().take(64 * 1024 + 3);
+    let mut bytes = Vec::with_capacity(1024);
+    input
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read secret input: {error}"))?;
+    if bytes.len() > 64 * 1024 + 2 {
+        return Err("secret input exceeds the 64 KiB limit".to_owned());
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    }
+    if bytes.len() > 64 * 1024 {
+        return Err("secret input exceeds the 64 KiB limit".to_owned());
+    }
+    String::from_utf8(bytes).map_err(|_| "secret input must be valid UTF-8".to_owned())
 }
 
 fn config_write_root() -> Result<std::path::PathBuf, String> {

@@ -1,4 +1,5 @@
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempHome(std::path::PathBuf);
@@ -1070,6 +1071,101 @@ fn native_config_commands_persist_atomically_and_redact_secrets()
     );
     let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
     assert!(stored["providers"]["fixture"].get("key").is_none());
+    Ok(())
+}
+
+#[test]
+fn config_env_uses_stdin_and_never_prints_secret_values() -> Result<(), Box<dyn std::error::Error>>
+{
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-env-command-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    )));
+    std::fs::create_dir_all(&home.0)?;
+    let state = home.0.join("native-state");
+    let initial = b"# keep\nOTHER=one\nLOCAL_API_KEY=old\n";
+    let native_env_file = state.join("config/.a0lite/.env");
+    std::fs::create_dir_all(native_env_file.parent().unwrap())?;
+    std::fs::write(&native_env_file, initial)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .args(["config", "env", "set", "LOCAL_API_KEY", "--stdin"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state)
+        .env_remove("A0LITE_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("secret stdin is piped")
+        .write_all(b"secret-value\n")?;
+    let set = child.wait_with_output()?;
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&set.stdout).contains("secret-value"));
+    let expected = b"# keep\nOTHER=one\nLOCAL_API_KEY=secret-value\n";
+    assert_eq!(std::fs::read(&native_env_file)?, expected);
+
+    let reference_home = home.0.join("reference-home");
+    // set_env writes to paths.personal(), the global personal config root.
+    let reference_env_file = reference_home.join(".a0lite/config/.a0lite/.env");
+    std::fs::create_dir_all(reference_env_file.parent().unwrap())?;
+    std::fs::write(&reference_env_file, initial)?;
+    let reference = Command::new("python3")
+        .args([
+            "-B",
+            "-c",
+            "from core import config; config.set_env('LOCAL_API_KEY', 'secret-value')",
+        ])
+        .current_dir(&home.0)
+        .env("HOME", &reference_home)
+        .env("A0LITE_HOME", reference_home.join(".a0lite"))
+        .env(
+            "PYTHONPATH",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
+        )
+        .output()?;
+    assert!(
+        reference.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&native_env_file)?,
+        std::fs::read(&reference_env_file)?
+    );
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", &state)
+            .env_remove("A0LITE_HOME")
+            .output()
+    };
+    let show = run(&["config", "env", "show"])?;
+    let shown: serde_json::Value = serde_json::from_slice(&show.stdout)?;
+    assert_eq!(shown["environment"]["LOCAL_API_KEY"], "[redacted]");
+    assert!(!String::from_utf8_lossy(&show.stdout).contains("secret-value"));
+    let get = run(&["config", "env", "get", "LOCAL_API_KEY"])?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&get.stdout)?["value"],
+        "[redacted]"
+    );
+    let forget = run(&["config", "env", "forget", "LOCAL_API_KEY"])?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&forget.stdout)?["removed"],
+        true
+    );
+    assert!(!std::fs::read_to_string(native_env_file)?.contains("LOCAL_API_KEY"));
     Ok(())
 }
 
