@@ -5,10 +5,16 @@ use std::time::Duration;
 static SIGNAL_EPOCH: AtomicUsize = AtomicUsize::new(0);
 static CTRL_C_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CancellationToken {
     local: Arc<AtomicBool>,
     signal_epoch: Arc<AtomicUsize>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CancellationToken {
