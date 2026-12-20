@@ -83,14 +83,12 @@ pub fn forget_env_value(root: &Path, name: &str) -> Result<bool, String> {
     let mut removed = false;
     let lines = contents
         .lines()
-        .filter_map(|line| {
-            if env_assignment_name(line) == Some(name) {
-                removed = true;
-                None
-            } else {
-                Some(line)
-            }
+        .filter(|line| {
+            let keep = env_assignment_name(line) != Some(name);
+            removed |= !keep;
+            keep
         })
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     if !removed {
         return Ok(false);
