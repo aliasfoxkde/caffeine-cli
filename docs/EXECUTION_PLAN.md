@@ -99,7 +99,7 @@ CLI and MCP can execute the same fixture task and return equivalent typed outcom
 
 ### Tasks
 
-- [~] Finish config precedence, trust roots, `.env` parsing, variable expansion, per-chat overrides, write/forget behavior, atomicity, and permissions. Personal `.env` values now have bounded stdin-only set, redacted show/get, forget, locked atomic writes, and strict variable names. Exact Python setter byte parity and adversarial name/value/permission/symlink cases are covered; managed Rust test and Clippy verification remain pending.
+- [~] Finish config precedence, trust roots, `.env` parsing, variable expansion, per-chat overrides, write/forget behavior, atomicity, and permissions. Personal `.env` values now have bounded stdin-only set, redacted show/get, forget, locked atomic writes, and strict variable names. Exact Python setter byte parity and adversarial name/value/permission/symlink cases are covered. PR #37 CI passed Rust formatting, tests, Clippy, rustdoc, Python 3.12/3.13, and Windows path contracts; local Harness jobs remain queued behind the shared Cargo lease.
 - [ ] Load enabled extensions once from trusted roots at startup; validate schema, version, source hash, and nearest-root precedence.
 - [ ] Support declarative prompt, format, and routing rules without executing arbitrary code.
 - [ ] Build a conversion inspector for Python plugins: inventory hooks/capabilities, identify supported declarative equivalents, and emit an explicit manual-review report for unsupported behavior.
