@@ -190,8 +190,8 @@ impl Provider {
         messages: &[Value],
         tools: &[Value],
         environment: &BTreeMap<String, String>,
-        mut on_text: F,
-        mut on_tool_call: C,
+        on_text: F,
+        on_tool_call: C,
     ) -> Result<ProviderReply, ProviderError>
     where
         F: FnMut(&str),
