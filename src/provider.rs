@@ -208,6 +208,7 @@ impl Provider {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn chat_completions_cancellable<F, C>(
         &self,
         model: &str,
@@ -234,6 +235,7 @@ impl Provider {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn chat_completions_async<F, C>(
         &self,
         model: &str,
@@ -557,6 +559,7 @@ fn retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || status >= 500
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consume_event_line<F, C>(
     bytes: &[u8],
     reply: &mut Value,
