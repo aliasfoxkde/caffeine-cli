@@ -11,6 +11,7 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 - Native commands: `--version`, `help`, `status`, `provider`, `model`, `models`, `config`, stateless `ask`, persistent `chat`, `mcp`, and `pipe --check`.
 - `chat` and bare `caffeine` start an interactive session; `caffeine chat <id>` resumes it. Messages are stored as bounded JSONL with atomic replacement and restrictive Unix permissions. Shell access requires the per-invocation `--tools` grant.
 - MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. CLI ask/chat cancellation is under implementation and validation; MCP cancellation, local API, ACP, full Python command parity, and executable plugin system remain incomplete. Global JSON config inspection and personal-layer writes are implemented.
+- `caffeine-amortyx` is a standalone model client for Fedora and T5500 on port 8082. It lists both live model catalogs, persists explicit backend/model selection, and sends bounded OpenAI-compatible requests without invoking the base `caffeine` binary. Fedora Turbo and T5500 Turbo each completed a live `OK` request after the T5500 GPU 1 service was restarted from its failed state.
 - Phase 1 is merged in `db366ed`; phase 2 create/resume and chat management are merged in `7f6c739` and `863f741`. The `native-chat-locking` branch adds exclusive per-chat process locks; local Harness validation passed 35 library and 14 process/parity tests plus format, Clippy, and release build.
 - The current `caffeine` symlink points to the Dec 18 `local-isolated-chat` binary, which reports ready but does not support current `provider`, `model`, or `config` commands. The installed binary is stale and must be replaced with a tested build from current source; do not overwrite the Python `a0lite` installation or its state.
 - Existing checks and release facts are maintained in [QUALITY_PLAN.md](QUALITY_PLAN.md). Re-read CI and GitHub state before release actions.
@@ -116,6 +117,7 @@ Extensions load deterministically from trusted roots. Conversion never silently 
 
 - [ ] Implement provider selection and route policy as a typed decision with a recorded chosen route and rationale code.
 - [ ] Integrate Amortyx via the provider contract with isolated credentials and explicit route errors.
+- [x] Add the setup-specific `caffeine-amortyx` direct endpoint wrapper with live model discovery, explicit selection, separate state, and no base-CLI dependency.
 - [ ] Integrate OpenCodifier for structured decisions only; validate schemas and preserve `verify`/`abstain` results.
 - [ ] Evaluate `llm.asm` through the same provider interface and compare output quality, latency, memory, and reliability before enabling it.
 - [ ] Prohibit silent provider switching. A failed selected route returns its provider, stage, stable code, retryability, and whether partial output was emitted.

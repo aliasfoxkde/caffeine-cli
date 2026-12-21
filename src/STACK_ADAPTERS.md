@@ -14,7 +14,8 @@ Keep decision support and language generation as separate, optional interfaces w
 ## Amortyx
 
 - Use the configured OpenAI-compatible chat-completions endpoint through the normal `ModelProvider` interface. Preserve the selected provider, model, headers, timeouts, streaming, and error behavior.
-- Do not hard-code machine addresses, tokens, or internal route names in the binary. Keep endpoints in config and secrets in the secret store.
+- The machine-local `caffeine-amortyx` utility is a separate direct client with Fedora and T5500 endpoint defaults; it lists each live `/v1/models` catalog and persists explicit backend/model selection. It must not invoke the base `caffeine` executable or silently fail over.
+- Keep endpoint defaults overridable for this local wrapper. Do not hard-code credentials or include them in its selection state.
 - Treat local availability and advertised models as runtime facts: probe health or models before reporting a route as ready. If the selected provider fails, return its typed failure; do not silently switch providers or replay a streamed request.
 - Treat Amortyx as an optional routing/optimization backend. The baseline Caffeine runtime must still work with a direct configured provider if Amortyx is absent.
 

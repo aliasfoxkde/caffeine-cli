@@ -7,7 +7,7 @@
 | `tests/` | Python reference contracts, Rust process-level parity fixtures, and opt-in benchmarks. |
 | `docs/` | Project map, conventions, agent workflow, delivery/quality plans, command parity inventory, and upstream audit. |
 | `.github/workflows/` | Pull-request CI and official platform releases from verified commit tags. |
-| `.a0lite/`, `bin/` | Repo-backed config and the existing Python Amortyx launcher. They do not configure the Rust runtime yet. |
+| `.a0lite/`, `bin/` | Repo-backed Python reference config, retained Python launcher, and standalone direct Fedora/T5500 `caffeine-amortyx` wrapper. |
 | `Cargo.toml`, `Cargo.lock` | Rust package metadata, runtime dependencies and release profile. |
 | `pyproject.toml`, `uv.lock` | Python reference test environment; not the Caffeine-cli release package. |
 | `wiki` Git remote | User-facing GitHub Wiki. `_Sidebar.md` and `_Footer.md` control navigation and footer. |

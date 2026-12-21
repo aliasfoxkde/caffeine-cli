@@ -1,9 +1,195 @@
 #!/bin/sh
 set -eu
 
-export CAFFEINE_HOME="${CAFFEINE_AMORTYX_HOME:-${HOME:?}/.caffeine-amortyx}"
-unset CAFFEINE_COMPAT_PROVIDER
-if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
-    exec caffeine --version
+FEDORA_URL=${CAFFEINE_AMORTYX_FEDORA_URL:-http://192.168.0.202:8082}
+T5500_URL=${CAFFEINE_AMORTYX_T5500_URL:-http://192.168.0.203:8082}
+STATE_HOME=${CAFFEINE_AMORTYX_HOME:-${HOME:?}/.caffeine-amortyx}
+SELECTION_FILE=$STATE_HOME/selection.json
+
+fail() {
+    code=$1
+    shift
+    printf 'Error[%s]: %s\n' "$code" "$*" >&2
+    exit 1
+}
+
+need_tools() {
+    command -v curl >/dev/null 2>&1 || fail dependency_missing 'curl is required'
+    command -v jq >/dev/null 2>&1 || fail dependency_missing 'jq is required'
+}
+
+backend_url() {
+    case $1 in
+        fedora) printf '%s\n' "$FEDORA_URL" ;;
+        t5500) printf '%s\n' "$T5500_URL" ;;
+        *) fail invalid_backend "backend must be fedora or t5500: $1" ;;
+    esac
+}
+
+fetch_models() {
+    backend=$1
+    url=$(backend_url "$backend")
+    response=$(curl --connect-timeout 3 --max-time 8 --max-filesize 4194304 --fail --silent --show-error "$url/v1/models") \
+        || fail backend_unavailable "$backend model catalog unavailable at $url/v1/models"
+    printf '%s' "$response" | jq -e '(.data | type) == "array" and (.data | length) <= 256' >/dev/null \
+        || fail invalid_model_catalog "$backend returned an invalid or oversized model catalog"
+    printf '%s\n' "$response"
+}
+
+show_models() {
+    backend=$1
+    json=${2:-false}
+    catalog=$(fetch_models "$backend")
+    if [ "$json" = true ]; then
+        printf '%s\n' "$catalog" | jq --arg backend "$backend" '. + {backend: $backend}'
+    else
+        printf '%s\n' "$catalog" | jq -r --arg backend "$backend" '
+            "\($backend):",
+            ("ID\tAVAILABLE\tSERVED\tLOADED\tDESCRIPTION"),
+            (.data[] | [.id, (.available // false), (.served // false), (.loaded // false), (.description // "")] | @tsv)
+        '
+    fi
+}
+
+save_selection() {
+    backend=$1
+    model=$2
+    [ ! -L "$STATE_HOME" ] || fail unsafe_config 'state directory must not be a symlink'
+    mkdir -p "$STATE_HOME"
+    chmod 700 "$STATE_HOME"
+    [ ! -L "$SELECTION_FILE" ] || fail unsafe_config 'selection file must not be a symlink'
+    tmp=$(mktemp "$STATE_HOME/.selection.XXXXXX") || fail config_write_failed 'cannot create selection file'
+    if ! jq -n --arg backend "$backend" --arg model "$model" \
+        '{version:1,backend:$backend,model:$model}' >"$tmp"; then
+        fail config_write_failed 'cannot encode selection'
+    fi
+    chmod 600 "$tmp"
+    mv "$tmp" "$SELECTION_FILE" || fail config_write_failed 'cannot save selection'
+}
+
+load_selection() {
+    [ -f "$SELECTION_FILE" ] || fail model_not_selected 'run caffeine-amortyx select <fedora|t5500> <model>'
+    [ ! -L "$SELECTION_FILE" ] || fail unsafe_config 'selection file must not be a symlink'
+    jq -e '(.version == 1) and (.backend == "fedora" or .backend == "t5500") and (.model | type == "string" and length > 0)' "$SELECTION_FILE" >/dev/null \
+        || fail invalid_selection 'selection file is invalid; run caffeine-amortyx select again'
+    selected_backend=$(jq -r '.backend' "$SELECTION_FILE")
+    selected_model=$(jq -r '.model' "$SELECTION_FILE")
+}
+
+usage() {
+    cat <<'EOF'
+caffeine-amortyx — direct Fedora/T5500 model client
+
+Usage:
+  caffeine-amortyx models [fedora|t5500] [--json]
+  caffeine-amortyx select <fedora|t5500> <model-id>
+  caffeine-amortyx status
+  caffeine-amortyx ask [--json] <prompt>
+
+The Fedora and T5500 URLs default to their local /v1 endpoints on port 8082.
+Selection is stored separately in $CAFFEINE_AMORTYX_HOME/selection.json.
+This command talks directly to those endpoints and does not invoke caffeine.
+EOF
+}
+
+if [ "${1:-}" = "--version" ] || [ "${1:-}" = "version" ]; then
+    printf 'caffeine-amortyx (direct router wrapper)\n'
+    exit 0
 fi
-exec caffeine --config='{"provider":"amortyx","model":"amortyx-agent"}' "$@"
+
+command_name=${1:-help}
+[ "$#" -eq 0 ] || shift
+
+case $command_name in
+    help|-h|--help)
+        usage
+        ;;
+    models|list)
+        need_tools
+        json=false
+        backend=all
+        for argument do
+            case $argument in
+                --json) json=true ;;
+                fedora|t5500) backend=$argument ;;
+                *) fail usage "unexpected models argument: $argument" ;;
+            esac
+        done
+        if [ "$backend" = all ]; then
+            if [ "$json" = true ]; then
+                printf '{"backends":['
+                first=true
+                for name in fedora t5500; do
+                    [ "$first" = true ] || printf ','
+                    show_models "$name" true
+                    first=false
+                done
+                printf ']}\n'
+            else
+                show_models fedora
+                printf '\n'
+                show_models t5500
+            fi
+        else
+            show_models "$backend" "$json"
+        fi
+        ;;
+    select|use)
+        need_tools
+        [ "$#" -eq 2 ] || fail usage 'select requires <fedora|t5500> <model-id>'
+        backend=$1
+        model=$2
+        catalog=$(fetch_models "$backend")
+        printf '%s\n' "$catalog" | jq -e --arg model "$model" \
+            '[.data[] | select(.id == $model and (.available // true) != false)] | length > 0' >/dev/null \
+            || fail model_unavailable "$model is not available on $backend; run caffeine-amortyx models $backend"
+        save_selection "$backend" "$model"
+        printf 'Selected %s on %s.\n' "$model" "$backend"
+        ;;
+    status)
+        need_tools
+        load_selection
+        url=$(backend_url "$selected_backend")
+        catalog=$(fetch_models "$selected_backend")
+        served=$(printf '%s\n' "$catalog" | jq --arg model "$selected_model" '[.data[] | select(.id == $model and (.served // false) == true)] | length')
+        printf 'backend=%s\nmodel=%s\nendpoint=%s/v1\nserved=%s\n' "$selected_backend" "$selected_model" "$url" "$served"
+        ;;
+    ask)
+        need_tools
+        json=false
+        if [ "${1:-}" = --json ]; then
+            json=true
+            shift
+        fi
+        [ "$#" -gt 0 ] || fail usage 'ask requires a prompt'
+        prompt=$*
+        prompt_length=$(printf '%s' "$prompt" | jq -Rs 'length')
+        [ "$prompt_length" -le 65536 ] || fail input_too_large 'prompt exceeds 64 KiB'
+        load_selection
+        url=$(backend_url "$selected_backend")
+        payload=$(jq -n --arg model "$selected_model" --arg prompt "$prompt" \
+            '{model:$model,messages:[{role:"user",content:$prompt}],max_tokens:512,stream:false}')
+        response=$(curl --connect-timeout 3 --max-time 600 --max-filesize 4194304 --silent --show-error \
+            --write-out '\n__CAFFEINE_HTTP__%{http_code}' \
+            --header 'Content-Type: application/json' --data-binary "$payload" \
+            "$url/v1/chat/completions") || fail request_failed "$selected_backend request failed"
+        status=${response##*__CAFFEINE_HTTP__}
+        body=${response%__CAFFEINE_HTTP__*}
+        case $status in
+            2??) ;;
+            *) detail=$(printf '%s' "$body" | jq -r '(.error.message // .error // "backend request failed" | tostring)[0:500]' 2>/dev/null || printf 'backend request failed')
+               fail provider_error "$selected_backend returned HTTP $status: $detail" ;;
+        esac
+        content=$(printf '%s' "$body" | jq -er '.choices[0].message.content | select(type == "string" and length > 0)') \
+            || fail empty_response "$selected_backend returned no visible assistant content"
+        if [ "$json" = true ]; then
+            jq -n --arg backend "$selected_backend" --arg model "$selected_model" --arg content "$content" \
+                '{backend:$backend,model:$model,content:$content}'
+        else
+            printf '%s\n' "$content"
+        fi
+        ;;
+    *)
+        fail usage "unknown command: $command_name"
+        ;;
+esac
