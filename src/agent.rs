@@ -210,6 +210,7 @@ fn terminal_schema() -> Vec<Value> {
     }})]
 }
 
+#[cfg(test)]
 fn invoke_tool(name: &str, arguments: Option<&Value>) -> String {
     invoke_tool_cancellable(name, arguments, &CancellationToken::new())
         .unwrap_or_else(|error| format!("Error: {error}"))

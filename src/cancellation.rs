@@ -21,7 +21,7 @@ impl CancellationToken {
     pub fn new() -> Self {
         Self {
             local: Arc::new(AtomicBool::new(false)),
-            signal_epoch: Arc::new(AtomicU64::new(SIGNAL_EPOCH.load(Ordering::Acquire))),
+            signal_epoch: Arc::new(AtomicUsize::new(SIGNAL_EPOCH.load(Ordering::Acquire))),
         }
     }
 
@@ -61,7 +61,12 @@ fn install_handler() -> Result<(), String> {
     }
 
     // POSIX signal handlers may only perform async-signal-safe operations.
-    let previous = unsafe { libc::signal(libc::SIGINT, handle_interrupt as libc::sighandler_t) };
+    let previous = unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_interrupt as *const () as libc::sighandler_t,
+        )
+    };
     if previous == libc::SIG_ERR {
         Err("could not install interrupt handler".to_owned())
     } else {

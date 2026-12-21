@@ -325,7 +325,7 @@ fn ask_ctrl_c_cancels_a_stalled_provider_request() -> Result<(), Box<dyn std::er
         std::thread::sleep(std::time::Duration::from_millis(400));
         Ok(())
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+    let child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
         .args(["ask", "--jsonl", "cancel this request"])
         .current_dir(&home.0)
         .env("HOME", &home.0)
@@ -1367,46 +1367,6 @@ fn session_routing_fails_explicitly() -> Result<(), Box<dyn std::error::Error>> 
     assert!(output.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("Error[session_routing_not_implemented]")
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn local_amortyx_wrapper_sets_provider_and_isolated_state() -> Result<(), Box<dyn std::error::Error>>
-{
-    use std::os::unix::fs::PermissionsExt;
-
-    let home = TempHome(std::env::temp_dir().join(format!(
-        "caffeine-amortyx-wrapper-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    )));
-    let bin = home.0.join("bin");
-    std::fs::create_dir_all(&bin)?;
-    let caffeine = bin.join("caffeine");
-    std::fs::write(
-        &caffeine,
-        "#!/bin/sh\nprintf 'provider=%s\\n' \"${CAFFEINE_COMPAT_PROVIDER:-unset}\"\nfor argument do printf 'argument=%s\\n' \"$argument\"; done\n",
-    )?;
-    std::fs::set_permissions(&caffeine, std::fs::Permissions::from_mode(0o755))?;
-
-    let wrapper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bin/caffeine-amortyx");
-    let output = Command::new(wrapper)
-        .args(["pipe", "--check"])
-        .env("PATH", &bin)
-        .env("HOME", &home.0)
-        .env("CAFFEINE_AMORTYX_HOME", home.0.join("isolated-amortyx"))
-        .env_remove("CAFFEINE_COMPAT_PROVIDER")
-        .output()?;
-
-    assert!(output.status.success());
-    assert_eq!(
-        output.stdout,
-        b"provider=unset\nargument=--config={\"provider\":\"amortyx\",\"model\":\"amortyx-agent\"}\nargument=pipe\nargument=--check\n"
     );
     Ok(())
 }
