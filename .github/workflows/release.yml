@@ -1,4 +1,4 @@
-name: Cross-platform prototype release
+name: Cross-platform release
 
 on:
   push:
@@ -85,7 +85,7 @@ jobs:
           Maintainer: Caffeine-cli maintainers <aliasfoxkde@users.noreply.github.com>
           Depends: libc6 (>= 2.35), libgcc-s1
           Description: AI-first native agent runtime and automation interface
-           Linux x86_64 prototype of Caffeine-cli.
+           Native Caffeine-cli runtime for Linux x86_64.
           EOF
             dpkg-deb --root-owner-group --build "$root" "dist/caffeine-cli_${version}_amd64.deb"
           fi
@@ -126,7 +126,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="Prototype release. Assets: Linux x86_64 binary and Debian package, Windows x86_64 executable, macOS Intel and Apple Silicon binaries, and SHA-256 checksums. No machine-specific Amortyx wrapper is included. Native \`ask\` streams a single provider response; unsupported commands return explicit errors and never hand off to Python. Tool execution, chat history, full Python parity, and platform signing/notarization remain incomplete. Review all assets, re-enable immutable releases, then publish this draft. See README and SECURITY.md for setup and limitations."
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          notes="Caffeine-cli ${version}. Native CLI includes provider/model selection, streamed one-shot asks, persistent chat, config management, explicit opt-in local tools, and MCP stdio. Assets: Linux x86_64 binary and Debian package, Windows x86_64 executable, macOS Intel and Apple Silicon binaries, plus SHA-256 checksums. The machine-specific caffeine-amortyx wrapper is not included. Full Python command parity, local API/ACP, executable plugin loading, and platform signing/notarization remain incomplete. See README.md and SECURITY.md for setup and security boundaries."
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "$GITHUB_REF_NAME" \
             --notes "$notes" \
