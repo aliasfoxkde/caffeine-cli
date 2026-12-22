@@ -9,7 +9,7 @@ Own Caffeine-cli CI, security scanning, dependency update policy, and tagged cro
 - Keep CI read-only, with explicit minimal token permissions and immutable action references.
 - The tag release job alone may write release artifacts; all validation and security jobs are read-only.
 - Do not restore the inherited A0 Lite/PyPI release workflow. Release notes must state actual CLI features and remaining parity/platform limits without calling a working CLI a prototype.
-- Release assets are assembled and checksummed before publication: Linux x86_64 binary and `.deb`, Windows x86_64 `.exe`, macOS Intel and Apple Silicon binaries. Never publish the machine-specific `caffeine-amortyx` wrapper.
+- Release assets are assembled and checksummed before publication: Linux x86_64 binary and `.deb`, Windows x86_64 `.exe`, plus macOS Intel and Apple Silicon binaries. The Apple Silicon binary cross-compiles on the Intel macOS runner to avoid a separate scarce runner queue. Never publish the machine-specific `caffeine-amortyx` wrapper.
 - The release matrix only stages a draft after all target jobs pass. Review every asset and checksum, enable immutable releases, then publish the draft. Document signing/notarization as unavailable until credentials and platform checks are configured.
 - Tags are `v<crate-semver>.<full-commit-hash>` and the workflow verifies the tag matches the checked-out source.
 - Run the workflow checks locally or through the managed Harness before changing required checks.

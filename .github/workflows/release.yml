@@ -34,12 +34,7 @@ jobs:
             os: macos-15-intel
             target: x86_64-apple-darwin
             asset: caffeine-macos-x86_64
-            binary: caffeine
-            deb: false
-          - id: macos-aarch64
-            os: macos-15
-            target: aarch64-apple-darwin
-            asset: caffeine-macos-aarch64
+            arm_asset: caffeine-macos-aarch64
             binary: caffeine
             deb: false
     runs-on: ${{ matrix.os }}
@@ -63,12 +58,20 @@ jobs:
           target: ${{ matrix.target }}
       - name: Build release binary
         shell: bash
-        run: cargo build --workspace --release --locked --target "${{ matrix.target }}"
+        run: |
+          cargo build --workspace --release --locked --target "${{ matrix.target }}"
+          if [[ "${{ matrix.id }}" == "macos-x86_64" ]]; then
+            rustup target add aarch64-apple-darwin
+            cargo build --workspace --release --locked --target aarch64-apple-darwin
+          fi
       - name: Package binary and Debian package
         shell: bash
         run: |
           mkdir -p dist
           install -m 0755 "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+          if [[ "${{ matrix.id }}" == "macos-x86_64" ]]; then
+            install -m 0755 target/aarch64-apple-darwin/release/caffeine "dist/${{ matrix.arm_asset }}"
+          fi
           package_deb="${{ matrix.deb }}"
           if [[ "$package_deb" == "true" ]]; then
             version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
