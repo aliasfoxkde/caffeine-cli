@@ -1,12 +1,15 @@
-use reqwest::blocking::{Client, Response};
+use crate::cancellation::CancellationToken;
+use futures_util::future::{Either, select};
 use reqwest::header::{
     AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
 };
+use reqwest::{Client, Response};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::future::Future;
 use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
 
 const ERROR_BODY_LIMIT: usize = 500;
 const MODEL_BODY_LIMIT: usize = 8 * 1024 * 1024;
@@ -16,6 +19,7 @@ const STREAM_LINE_LIMIT: usize = 8 * 1024 * 1024;
 pub enum FailureKind {
     Retryable,
     Permanent,
+    Cancelled,
 }
 
 #[derive(Debug)]
@@ -123,18 +127,35 @@ impl Provider {
         environment: &BTreeMap<String, String>,
     ) -> Result<Vec<String>, ProviderError> {
         self.require_chat_api()?;
+        runtime()?.block_on(self.models_async(environment))
+    }
+
+    async fn models_async(
+        &self,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, ProviderError> {
         let client = client()?;
         let response = client
             .get(format!("{}/models", self.url))
             .headers(self.resolved_headers(environment)?)
             .send()
+            .await
             .map_err(|_| unavailable(format!("{} cannot be reached", self.name)))?;
-        let response = checked(self, response, environment)?;
+        let mut response = checked(self, response, environment, &CancellationToken::new()).await?;
         let mut bytes = Vec::new();
-        response
-            .take(MODEL_BODY_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| unavailable(format!("{} model response failed", self.name)))?;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| unavailable(format!("{} model response failed", self.name)))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MODEL_BODY_LIMIT {
+                return Err(permanent(format!(
+                    "{} model response exceeded the size limit",
+                    self.name
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if bytes.len() > MODEL_BODY_LIMIT {
             return Err(permanent(format!(
                 "{} model response exceeded the size limit",
@@ -169,6 +190,59 @@ impl Provider {
         messages: &[Value],
         tools: &[Value],
         environment: &BTreeMap<String, String>,
+        on_text: F,
+        on_tool_call: C,
+    ) -> Result<ProviderReply, ProviderError>
+    where
+        F: FnMut(&str),
+        C: FnMut(),
+    {
+        self.chat_completions_cancellable(
+            model,
+            messages,
+            tools,
+            environment,
+            &CancellationToken::new(),
+            on_text,
+            on_tool_call,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn chat_completions_cancellable<F, C>(
+        &self,
+        model: &str,
+        messages: &[Value],
+        tools: &[Value],
+        environment: &BTreeMap<String, String>,
+        cancellation: &CancellationToken,
+        on_text: F,
+        on_tool_call: C,
+    ) -> Result<ProviderReply, ProviderError>
+    where
+        F: FnMut(&str),
+        C: FnMut(),
+    {
+        self.require_chat_api()?;
+        runtime()?.block_on(self.chat_completions_async(
+            model,
+            messages,
+            tools,
+            environment,
+            cancellation,
+            on_text,
+            on_tool_call,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn chat_completions_async<F, C>(
+        &self,
+        model: &str,
+        messages: &[Value],
+        tools: &[Value],
+        environment: &BTreeMap<String, String>,
+        cancellation: &CancellationToken,
         mut on_text: F,
         mut on_tool_call: C,
     ) -> Result<ProviderReply, ProviderError>
@@ -176,7 +250,9 @@ impl Provider {
         F: FnMut(&str),
         C: FnMut(),
     {
-        self.require_chat_api()?;
+        if cancellation.is_cancelled() {
+            return Err(cancelled_error());
+        }
         let mut plain_messages = Vec::with_capacity(messages.len());
         for message in messages {
             if let Some(object) = message.as_object() {
@@ -196,14 +272,112 @@ impl Provider {
                 overrides.insert(key.clone(), value.clone());
             }
         }
-        let response = client()?
+        let request = client()?
             .post(format!("{}/chat/completions", self.url))
             .headers(self.resolved_headers(environment)?)
             .json(&body)
-            .send()
+            .send();
+        let response = cancelable(request, cancellation)
+            .await?
             .map_err(|_| unavailable(format!("{} request failed", self.name)))?;
-        let response = checked(self, response, environment)?;
-        self.consume_events(response, environment, &mut on_text, &mut on_tool_call)
+        let response = checked(self, response, environment, cancellation).await?;
+        self.consume_events(
+            response,
+            environment,
+            cancellation,
+            &mut on_text,
+            &mut on_tool_call,
+        )
+        .await
+    }
+
+    async fn consume_events<F, C>(
+        &self,
+        mut response: Response,
+        environment: &BTreeMap<String, String>,
+        cancellation: &CancellationToken,
+        on_text: &mut F,
+        on_tool_call: &mut C,
+    ) -> Result<ProviderReply, ProviderError>
+    where
+        F: FnMut(&str),
+        C: FnMut(),
+    {
+        let mut reply = json!({"role": "assistant", "content": ""});
+        let mut reasoning = String::new();
+        let mut usage = Value::Object(Map::new());
+        let mut buffered = Vec::new();
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            let chunk = cancelable(response.chunk(), cancellation)
+                .await?
+                .map_err(|_| unavailable(format!("{} stream failed", self.name)))?;
+            let Some(chunk) = chunk else { break };
+            buffered.extend_from_slice(&chunk);
+            while let Some(end) = buffered.iter().position(|byte| *byte == b'\n') {
+                if end + 1 > STREAM_LINE_LIMIT {
+                    return Err(permanent(format!(
+                        "{} stream event exceeded the size limit",
+                        self.name
+                    )));
+                }
+                let remainder = buffered.split_off(end + 1);
+                let line = std::mem::replace(&mut buffered, remainder);
+                if consume_event_line(
+                    &line[..line.len().saturating_sub(1)],
+                    &mut reply,
+                    &mut reasoning,
+                    &mut usage,
+                    self,
+                    environment,
+                    on_text,
+                    on_tool_call,
+                )? {
+                    if !reasoning.trim().is_empty() {
+                        reply["_extras"] = json!({"llm.reasoning": reasoning.trim()});
+                    }
+                    return Ok(ProviderReply {
+                        message: reply,
+                        usage,
+                    });
+                }
+            }
+            if buffered.len() > STREAM_LINE_LIMIT {
+                return Err(permanent(format!(
+                    "{} stream event exceeded the size limit",
+                    self.name
+                )));
+            }
+        }
+        if !buffered.is_empty()
+            && consume_event_line(
+                &buffered,
+                &mut reply,
+                &mut reasoning,
+                &mut usage,
+                self,
+                environment,
+                on_text,
+                on_tool_call,
+            )?
+        {
+            if !reasoning.trim().is_empty() {
+                reply["_extras"] = json!({"llm.reasoning": reasoning.trim()});
+            }
+            return Ok(ProviderReply {
+                message: reply,
+                usage,
+            });
+        }
+        if !reasoning.trim().is_empty() {
+            reply["_extras"] = json!({"llm.reasoning": reasoning.trim()});
+        }
+        Ok(ProviderReply {
+            message: reply,
+            usage,
+        })
     }
 
     fn require_chat_api(&self) -> Result<(), ProviderError> {
@@ -215,113 +389,6 @@ impl Provider {
                 self.name, self.api
             )))
         }
-    }
-
-    fn consume_events<F, C>(
-        &self,
-        response: Response,
-        environment: &BTreeMap<String, String>,
-        on_text: &mut F,
-        on_tool_call: &mut C,
-    ) -> Result<ProviderReply, ProviderError>
-    where
-        F: FnMut(&str),
-        C: FnMut(),
-    {
-        let mut reply = json!({"role": "assistant", "content": ""});
-        let mut reasoning = String::new();
-        let mut usage = Value::Object(Map::new());
-        let mut reader = BufReader::new(response);
-        let mut bytes = Vec::new();
-        loop {
-            if !read_event_line(&mut reader, &mut bytes, &self.name)? {
-                break;
-            }
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
-            let line = std::str::from_utf8(&bytes)
-                .map_err(|_| permanent(format!("{} returned invalid stream data", self.name)))?;
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                break;
-            }
-            if data.is_empty() {
-                continue;
-            }
-            let event: Value = serde_json::from_str(data).map_err(|error| {
-                permanent(format!(
-                    "{} returned invalid stream data: {error}",
-                    self.name
-                ))
-            })?;
-            if let Some(error) = event.get("error") {
-                let code = error.get("code").and_then(status_code);
-                let message = redact(&format!("{}: {error}", self.name), self, environment);
-                return Err(if code.is_some_and(retryable_status) {
-                    unavailable(message)
-                } else {
-                    permanent(message)
-                });
-            }
-            if let Some(values) = event.get("usage").and_then(Value::as_object)
-                && let Some(current) = usage.as_object_mut()
-            {
-                current.extend(
-                    values
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone())),
-                );
-            }
-            if let Some(choices) = event.get("choices").and_then(Value::as_array) {
-                for choice in choices {
-                    let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
-                        continue;
-                    };
-                    if let Some(text) = delta
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .filter(|text| !text.is_empty())
-                    {
-                        let is_first = reply["content"].as_str().unwrap_or_default().is_empty();
-                        let text = if is_first { text.trim_start() } else { text };
-                        if !text.is_empty() {
-                            reply["content"] = Value::String(format!(
-                                "{}{}",
-                                reply["content"].as_str().unwrap_or_default(),
-                                text
-                            ));
-                            on_text(text);
-                        }
-                    }
-                    for key in ["reasoning_content", "reasoning"] {
-                        if let Some(text) = delta.get(key).and_then(Value::as_str) {
-                            reasoning.push_str(text);
-                            break;
-                        }
-                    }
-                    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                        for piece in calls {
-                            on_tool_call();
-                            merge_tool_call(&mut reply, piece);
-                        }
-                    }
-                }
-            }
-        }
-        if !reasoning.trim().is_empty() {
-            reply["_extras"] = json!({"llm.reasoning": reasoning.trim()});
-        }
-        Ok(ProviderReply {
-            message: reply,
-            usage,
-        })
     }
 }
 
@@ -413,10 +480,37 @@ fn client() -> Result<Client, ProviderError> {
     }
 }
 
-fn checked(
+fn runtime() -> Result<&'static Runtime, ProviderError> {
+    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+    match RUNTIME.get_or_init(|| {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "async runtime initialization failed".to_owned())
+    }) {
+        Ok(runtime) => Ok(runtime),
+        Err(message) => Err(unavailable(message.clone())),
+    }
+}
+
+async fn cancelable<F>(
+    future: F,
+    cancellation: &CancellationToken,
+) -> Result<F::Output, ProviderError>
+where
+    F: Future,
+{
+    match select(Box::pin(future), Box::pin(cancellation.cancelled())).await {
+        Either::Left((output, _)) => Ok(output),
+        Either::Right(((), _)) => Err(cancelled_error()),
+    }
+}
+
+async fn checked(
     provider: &Provider,
-    response: Response,
+    mut response: Response,
     environment: &BTreeMap<String, String>,
+    cancellation: &CancellationToken,
 ) -> Result<Response, ProviderError> {
     let status = response.status();
     if status.is_success() {
@@ -428,9 +522,15 @@ fn checked(
         FailureKind::Permanent
     };
     let mut body = Vec::new();
-    let _ = response
-        .take(ERROR_BODY_LIMIT as u64)
-        .read_to_end(&mut body);
+    while body.len() < ERROR_BODY_LIMIT {
+        match cancelable(response.chunk(), cancellation).await? {
+            Ok(Some(chunk)) => {
+                let remaining = ERROR_BODY_LIMIT - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            }
+            _ => break,
+        }
+    }
     let body = String::from_utf8_lossy(&body);
     let body = redact(body.trim(), provider, environment);
     let message = format!("{} answered {}: {}", provider.name, status.as_u16(), body);
@@ -459,36 +559,98 @@ fn retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || status >= 500
 }
 
-fn read_event_line(
-    reader: &mut impl BufRead,
-    line: &mut Vec<u8>,
-    provider: &str,
-) -> Result<bool, ProviderError> {
-    line.clear();
-    loop {
-        let available = reader
-            .fill_buf()
-            .map_err(|_| unavailable(format!("{provider} stream failed")))?;
-        if available.is_empty() {
-            return Ok(!line.is_empty());
-        }
-        let count = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(available.len(), |index| index + 1);
-        if line.len() + count > STREAM_LINE_LIMIT {
-            return Err(permanent(format!(
-                "{provider} stream event exceeded the size limit"
-            )));
-        }
-        let chunk = available[..count].to_vec();
-        let ended = chunk.last() == Some(&b'\n');
-        reader.consume(count);
-        line.extend_from_slice(&chunk);
-        if ended {
-            return Ok(true);
+#[allow(clippy::too_many_arguments)]
+fn consume_event_line<F, C>(
+    bytes: &[u8],
+    reply: &mut Value,
+    reasoning: &mut String,
+    usage: &mut Value,
+    provider: &Provider,
+    environment: &BTreeMap<String, String>,
+    on_text: &mut F,
+    on_tool_call: &mut C,
+) -> Result<bool, ProviderError>
+where
+    F: FnMut(&str),
+    C: FnMut(),
+{
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let line = std::str::from_utf8(bytes)
+        .map_err(|_| permanent(format!("{} returned invalid stream data", provider.name)))?;
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    if data.is_empty() {
+        return Ok(false);
+    }
+    let event: Value = serde_json::from_str(data).map_err(|error| {
+        permanent(format!(
+            "{} returned invalid stream data: {error}",
+            provider.name
+        ))
+    })?;
+    if let Some(error) = event.get("error") {
+        let code = error.get("code").and_then(status_code);
+        let message = redact(
+            &format!("{}: {error}", provider.name),
+            provider,
+            environment,
+        );
+        return Err(if code.is_some_and(retryable_status) {
+            unavailable(message)
+        } else {
+            permanent(message)
+        });
+    }
+    if let Some(values) = event.get("usage").and_then(Value::as_object)
+        && let Some(current) = usage.as_object_mut()
+    {
+        current.extend(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    if let Some(choices) = event.get("choices").and_then(Value::as_array) {
+        for choice in choices {
+            let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+                continue;
+            };
+            if let Some(text) = delta
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            {
+                let is_first = reply["content"].as_str().unwrap_or_default().is_empty();
+                let text = if is_first { text.trim_start() } else { text };
+                if !text.is_empty() {
+                    reply["content"] = Value::String(format!(
+                        "{}{}",
+                        reply["content"].as_str().unwrap_or_default(),
+                        text
+                    ));
+                    on_text(text);
+                }
+            }
+            for key in ["reasoning_content", "reasoning"] {
+                if let Some(text) = delta.get(key).and_then(Value::as_str) {
+                    reasoning.push_str(text);
+                    break;
+                }
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for piece in calls {
+                    on_tool_call();
+                    merge_tool_call(reply, piece);
+                }
+            }
         }
     }
+    Ok(false)
 }
 
 fn status_code(value: &Value) -> Option<u16> {
@@ -513,6 +675,13 @@ fn unavailable(message: impl Into<String>) -> ProviderError {
     ProviderError {
         kind: FailureKind::Retryable,
         message: message.into(),
+    }
+}
+
+pub fn cancelled_error() -> ProviderError {
+    ProviderError {
+        kind: FailureKind::Cancelled,
+        message: "operation cancelled".to_owned(),
     }
 }
 
@@ -559,6 +728,41 @@ mod tests {
             );
             stream.write_all(response.as_bytes()).unwrap();
             String::from_utf8_lossy(&request).into_owned()
+        });
+        (format!("http://{address}/v1"), worker)
+    }
+
+    fn stalled_stream() -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let count = stream.read(&mut chunk).unwrap();
+                if count == 0 {
+                    return;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            thread::sleep(Duration::from_secs(1));
         });
         (format!("http://{address}/v1"), worker)
     }
@@ -696,5 +900,32 @@ mod tests {
         assert_eq!(error.kind, FailureKind::Retryable);
         assert!(!error.message.contains("test-token"));
         assert!(!error.message.contains("present"));
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_stalled_provider_stream() {
+        let (url, worker) = stalled_stream();
+        let cancellation = CancellationToken::new();
+        let signal = cancellation.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            signal.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = provider(url)
+            .chat_completions_cancellable(
+                "fixture-model",
+                &[],
+                &[],
+                &environment(),
+                &cancellation,
+                |_| {},
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, FailureKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        canceller.join().unwrap();
+        worker.join().unwrap();
     }
 }

@@ -6,14 +6,15 @@ Own small command wrappers installed beside the native Caffeine binary.
 
 ## Ownership
 
-- `caffeine-amortyx` sets an isolated native state home and preselects the Amortyx provider/model. It does not load credentials or hand execution to Python.
+- `caffeine-amortyx` is a standalone client for the local Fedora and T5500 model endpoints. It lists live `/v1/models` catalogs, saves an explicit backend/model selection, and sends direct chat-completion requests. It must not invoke the base `caffeine` CLI.
 - `a0lite-amortyx` is the retained Python reference launcher; its implementation and credential behavior remain documented under `.a0lite/AGENTS.md`.
 
 ## Local Contracts
 
-- Keep wrappers thin; provider transport and credential resolution belong to the runtime.
-- Do not source credential files or print secrets from the native wrapper.
-- The wrapper must remain thin and must not read, source, print, or copy provider credentials. Native credential resolution stays in the Rust provider module.
+- Keep wrappers thin and bound model catalog, prompt, response, and timeout sizes.
+- The Amortyx wrapper defaults to Fedora `192.168.0.202:8082` and T5500 `192.168.0.203:8082`; endpoint environment overrides support isolated tests and machine changes.
+- Never route through the base `caffeine` executable. Do not silently switch hosts or models after a request failure.
+- Persist only the chosen backend and model in a private atomic selection file. Do not store credentials or expose provider reasoning.
 
 ## Work Guidance
 
@@ -21,7 +22,7 @@ Own small command wrappers installed beside the native Caffeine binary.
 ## Verification
 
 - Run `sh -n bin/caffeine-amortyx`.
-- With `caffeine` on `PATH`, verify `caffeine-amortyx --version` and `caffeine-amortyx pipe --check`.
+- Verify model catalogs, selection persistence, and a bounded chat-completion request against loopback fixtures; then smoke-test the configured Fedora/T5500 endpoints when available.
 
 ## Child DOX Index
 

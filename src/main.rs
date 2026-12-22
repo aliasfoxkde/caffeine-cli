@@ -24,6 +24,9 @@ fn fail(code: &str, message: &str, retryable: bool, output: ErrorOutput, status:
 }
 
 fn provider_failure(error: caffeine_cli::provider::ProviderError, output: ErrorOutput) -> ExitCode {
+    if error.kind == caffeine_cli::provider::FailureKind::Cancelled {
+        return fail("cancelled", &error.message, false, output, 130);
+    }
     let retryable = error.kind == caffeine_cli::provider::FailureKind::Retryable;
     fail(
         if retryable {
@@ -575,6 +578,10 @@ fn chat(
         }
     };
     let mut session = session.expect("chat is open");
+    let cancellation = caffeine_cli::cancellation::CancellationToken::new();
+    if let Err(error) = cancellation.install_ctrl_c() {
+        return fail("signal_handler_error", &error, false, error_output, 1);
+    }
     if jsonl {
         println!(
             "{}",
@@ -614,7 +621,8 @@ fn chat(
         if text.is_empty() {
             continue;
         }
-        let result = caffeine_cli::agent::run_turn(
+        cancellation.reset();
+        let result = caffeine_cli::agent::run_turn_with_cancellation(
             caffeine_cli::agent::TurnRequest {
                 provider: &provider,
                 model: &model,
@@ -624,12 +632,22 @@ fn chat(
                 messages: &mut session.messages,
                 allow_tools,
             },
+            &cancellation,
             |event| emit_turn_event(event, jsonl),
         );
         if let Err(error) = session.save() {
             return fail("chat_save_error", &error, false, error_output, 1);
         }
         if let Err(error) = result {
+            if error.kind == caffeine_cli::provider::FailureKind::Cancelled {
+                if jsonl {
+                    println!("{}", serde_json::json!({"type":"cancelled"}));
+                } else {
+                    eprintln!("\nTurn cancelled.");
+                }
+                turn_failed = false;
+                continue;
+            }
             let retryable = error.kind == caffeine_cli::provider::FailureKind::Retryable;
             if jsonl {
                 println!(
@@ -910,7 +928,11 @@ fn ask(snapshot: &caffeine_cli::config::Snapshot, args: &[String]) -> ExitCode {
     }
     let mut stdout = io::stdout().lock();
     let mut messages = Vec::new();
-    let result = caffeine_cli::agent::run_turn(
+    let cancellation = caffeine_cli::cancellation::CancellationToken::new();
+    if let Err(error) = cancellation.install_ctrl_c() {
+        return fail("signal_handler_error", &error, false, error_output, 1);
+    }
+    let result = caffeine_cli::agent::run_turn_with_cancellation(
         caffeine_cli::agent::TurnRequest {
             provider: &provider,
             model: &model,
@@ -920,6 +942,7 @@ fn ask(snapshot: &caffeine_cli::config::Snapshot, args: &[String]) -> ExitCode {
             messages: &mut messages,
             allow_tools,
         },
+        &cancellation,
         |event| {
             let completed = matches!(&event, caffeine_cli::agent::TurnEvent::Completed { .. });
             let rendered = match event {

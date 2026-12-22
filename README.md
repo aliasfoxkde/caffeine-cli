@@ -4,7 +4,7 @@ Caffeine-cli is a Rust agent runtime. The retained Python A0 Lite source is its 
 
 ## Current release
 
-The [official release page](https://github.com/aliasfoxkde/caffeine-cli/releases) contains earlier Linux binaries that predate current source. The native CLI supports `caffeine chat [--tools] [--jsonl] [<id>]`, one-shot `caffeine ask [--tools] [--jsonl] <text>`, `config`, `provider`, `model`, `models`, `status`, `help`, `mcp`, and `pipe --check`. Bare `caffeine` starts a new interactive chat. Chat history is stored under `$CAFFEINE_HOME/chats` (default `~/.caffeine-cli/chats`) and can be resumed with `caffeine chat <id>`. Local shell access requires the explicit `--tools` option for that invocation; MCP ask calls do not grant it. API, ACP, and plugin execution are not implemented. Unsupported commands return a stable error and are never handed to Python.
+The [official release page](https://github.com/aliasfoxkde/caffeine-cli/releases) contains earlier Linux binaries that predate current source. The native CLI supports `caffeine chat [--tools] [--jsonl] [<id>]`, one-shot `caffeine ask [--tools] [--jsonl] <text>`, `config`, `provider`, `model`, `models`, `status`, `help`, `mcp`, and `pipe --check`. Bare `caffeine` starts a new interactive chat. Chat history is stored under `$CAFFEINE_HOME/chats` (default `~/.caffeine-cli/chats`) and can be resumed with `caffeine chat <id>`. Ctrl-C cancels an active CLI turn; partial assistant output is not saved, and a granted terminal process tree is terminated. Local shell access requires the explicit `--tools` option for that invocation; MCP ask calls do not grant it. API, ACP, and plugin execution are not implemented. Unsupported commands return a stable error and are never handed to Python.
 
 Verify the downloaded binary and install it on `PATH`:
 
@@ -49,7 +49,7 @@ Environment values are never printed; `show` and `get` report only redacted valu
 
 Run `caffeine mcp` to serve the MCP stdio transport. It supports the [2026-07-28 stateless protocol](https://modelcontextprotocol.io/specification/2026-07-28) and the 2025-11-25 initialize handshake, and advertises `caffeine_status`, `caffeine_models`, and `caffeine_ask`. MCP ask calls do not enable local shell execution; shell tools remain available only through an explicit CLI `--tools` grant. Configure this command as a stdio server in the MCP client.
 
-Native Rust state uses a separate `$HOME/.caffeine-cli` directory. `caffeine models` reads `$CAFFEINE_HOME/config/.a0lite/config.json` and its `.env`; process environment values take precedence. The local `caffeine-amortyx` wrapper selects the Amortyx provider/model and a separate state home. It does not load credentials; configure the provider key through the normal native environment or config path. Neither launcher replaces `a0lite` or `a0`.
+Native Rust state uses a separate `$HOME/.caffeine-cli` directory. `caffeine models` reads `$CAFFEINE_HOME/config/.a0lite/config.json` and its `.env`; process environment values take precedence. `caffeine-amortyx` is a separate direct client for the Fedora (`192.168.0.202:8082`) and T5500 (`192.168.0.203:8082`) model endpoints; it does not invoke `caffeine`. Run `caffeine-amortyx models` to view live catalogs, `caffeine-amortyx select fedora Turbo` to save a route, and `caffeine-amortyx ask '...'` to call it. It stores only the chosen backend/model in `$CAFFEINE_AMORTYX_HOME/selection.json` (default `~/.caffeine-amortyx/selection.json`).
 
 ## Build and verify
 
