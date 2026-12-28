@@ -12,7 +12,7 @@ Native Caffeine-cli runtime, developed alongside the retained Python A0 Lite beh
 - `ops.rs` owns trust/info/init/cleanup/tips/sessions and plugin listing/switch/inspect operations.
 - `context.rs` owns context token limits, message-size estimation, reports, and chat compaction through the shared runtime.
 - `convert.rs` owns bounded Python plugin inspection, hook/capability inventory, and manual-review conversion reports.
-- `acp.rs` owns the ACP stdio JSON-RPC lifecycle, session map, prompt workers, cancellation, tool update notifications, and model config option handling.
+- `acp.rs` owns the ACP stdio JSON-RPC lifecycle, session map, a bounded eight-prompt worker pool, cancellation, tool update notifications, and model config option handling.
 - `cli.rs` owns launch argument parsing, command alias normalization, session target selection and launch configuration.
 - `commands.rs` owns the current bounded command catalog and human/JSON help, including native provider/model selection and provider model discovery. Entries describe supported behavior only; a future trusted extension loader may add entries.
 - `config.rs` owns nested JSON merge, bounded `.env` syntax parsing and variable resolution, plus atomic multi-setting writes.

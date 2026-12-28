@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 const LINE_LIMIT: usize = 1024 * 1024;
 const PROTOCOL_VERSION: u64 = 1;
+const MAX_ACTIVE_PROMPTS: usize = 8;
 
 struct Session {
     chat: Chat,
@@ -241,13 +242,15 @@ fn handle_message(state: &Arc<AcpState>, message: Value) {
                 }
             };
             let token = Token::new();
-            {
-                let mut active = lock(&state.active);
-                if active.contains_key(&session_id) {
-                    send_error(state, id, -32603, "A message is being answered");
-                    return;
-                }
-                active.insert(session_id.clone(), token.clone());
+            let admission =
+                admit_prompt(&mut lock(&state.active), session_id.clone(), token.clone());
+            if let Err(error) = admission {
+                let message = match error {
+                    PromptAdmissionError::SessionBusy => "A message is being answered",
+                    PromptAdmissionError::AtCapacity => "ACP prompt capacity reached",
+                };
+                send_error(state, id, -32603, message);
+                return;
             }
             let state = Arc::clone(state);
             std::thread::spawn(move || {
@@ -260,6 +263,27 @@ fn handle_message(state: &Arc<AcpState>, message: Value) {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromptAdmissionError {
+    SessionBusy,
+    AtCapacity,
+}
+
+fn admit_prompt(
+    active: &mut HashMap<String, Token>,
+    session_id: String,
+    token: Token,
+) -> Result<(), PromptAdmissionError> {
+    if active.contains_key(&session_id) {
+        return Err(PromptAdmissionError::SessionBusy);
+    }
+    if active.len() >= MAX_ACTIVE_PROMPTS {
+        return Err(PromptAdmissionError::AtCapacity);
+    }
+    active.insert(session_id, token);
+    Ok(())
 }
 
 fn current_cwd(params: &Value) -> Result<PathBuf, String> {
@@ -551,5 +575,27 @@ fn handle_slash(session: &mut Session, text: &str) -> String {
         }
         "cwd" => format!("{}\n", session.cwd.display()),
         _ => format!("unknown command: /{command}\n"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_active_prompt_workers_and_rejects_duplicate_sessions() {
+        let mut active = HashMap::new();
+        for index in 0..MAX_ACTIVE_PROMPTS {
+            admit_prompt(&mut active, index.to_string(), Token::new()).unwrap();
+        }
+        assert_eq!(
+            admit_prompt(&mut active, "0".to_owned(), Token::new()),
+            Err(PromptAdmissionError::SessionBusy)
+        );
+        assert_eq!(
+            admit_prompt(&mut active, "overflow".to_owned(), Token::new()),
+            Err(PromptAdmissionError::AtCapacity)
+        );
+        assert_eq!(active.len(), MAX_ACTIVE_PROMPTS);
     }
 }
