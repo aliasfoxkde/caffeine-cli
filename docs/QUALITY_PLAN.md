@@ -5,14 +5,16 @@ Audit date: 2026-12-28. Product: Caffeine-cli. Repository: `aliasfoxkde/caffeine
 ## Current state
 
 - The Python `a0lite/` tree remains the behavioral oracle and standalone executable. Caffeine does not launch Python as a fallback.
-- Installed Rust command surface still comes from the separately promoted 0.1.1 binary; PR #45 adds the broader command/API/ACP work. The Python `a0lite` install and state remain separate.
+- PR #45 is merged to `main` as `5e65557e30aa6657fb46a0833d9ed4fde8ce2b49`. The v0.1.2 Linux artifact is installed side-by-side at `~/.local/share/caffeine-cli/releases/v0.1.2.5e65557e30aa6657fb46a0833d9ed4fde8ce2b49/caffeine`; `~/.local/bin/caffeine` points to it and `caffeine-v0.1.1` preserves the previous Rust install. Python `a0lite` and its state remain separate.
 - Release `v0.1.0.11be3d634694b44e84ee61de2563932368031bd5` is the latest published release. Draft `v0.1.1.2d99ecfa86b85f0e0ed661ef3ba2fe3a8b5cf1a0` has Linux x86_64 binary/DEB, Windows x86_64, macOS x86_64/arm64, and SHA-256 assets. It remains a draft; it is not the current feature branch.
 - The local Amortyx wrapper is separate from the official release and does not call the base CLI. Its loopback fixture passes; live checks from this host found Fedora `192.168.0.202:8082` refusing connections and T5500 `192.168.0.203:8082` timing out. Its setup-specific endpoints and use are documented in `src/STACK_ADAPTERS.md`.
-- PR #45 (`analysis/rust-rewrite-gaps`, head `7778c6a`) is rebased onto current main `7de82d4`. CI run `52213474031` passed Rust checks (format, tests, Clippy, optimized release build), Python 3.12/3.13, and Windows path contracts; CodeQL run `52213474035` passed all languages. The PR is mergeable. Merge and promotion remain open.
+- PR #45 merged successfully. CI run `52213871190` passed Rust checks (format, tests, Clippy, optimized release build), Python 3.12/3.13, and Windows path contracts; CodeQL run `52213871191` passed all languages; dependency review `52213871261` passed. One transient Python 3.12 ACP test failed on its first run and passed on rerun and in the full local Python 3.12 suite. The merged source is verified by these checks; full behavioral parity is still open.
 - The 35-row Python command inventory maps 22 commands to native code and documents 13 retirements. This mapping is not behavioral parity: exact success/error/side-effect fixtures remain open.
 - Personal `.env` values support redacted show/get, bounded stdin-only set, and forget with locked private writes. Full Python config precedence and error parity remain open.
 - Plugin discovery and Python conversion inspection are read-only. Native plugin execution and capability-bearing workers are not implemented. The native runtime does not yet provide Amortyx dynamic routing or OpenCodifier decision calls.
 - The measured `pipe --check` dispatch benchmark ran 50 interleaved source/release pairs. Python p50/p95 were 171.674/192.150 ms with 28,876 KiB peak RSS; Rust was 3.348/4.024 ms with 9,364 KiB peak RSS. That is 51.3x median dispatch speed and 67.6% lower peak RSS on this no-model command only. It is not an agent-task speedup claim.
+- A separate 31-run `help` startup benchmark on this host measured Python median/p95 146.799/164.359 ms and median sampled process-tree RSS 27,948 KiB; Rust v0.1.2 measured 1.859/2.374 ms and 436 KiB. Both returned exit 0 with stable output per runtime, but stdout differs, so this is a startup/dispatch comparison and not an output-parity test. The 1 ms RSS sampler can miss brief peaks; it is not an agent-task speedup claim.
+- Tag `v0.1.2.5e65557e30aa6657fb46a0833d9ed4fde8ce2b49` is pushed. Release workflow `52214718082` has Linux and Windows builds passing; macOS Intel remains queued and draft staging waits for it. The Linux binary and DEB passed local smoke checks and were installed; final workflow SHA256 manifest verification and DEB install/removal testing remain pending. No official v0.1.2 release is published yet.
 
 ## Verification observed for the active branch
 
@@ -28,7 +30,7 @@ Rust profiles must run through backend-fixed. If local resource admission blocks
 
 | Priority | Work | Acceptance evidence |
 |---|---|---|
-| P0 | Merge and promote PR #45 after all required checks complete. | Review the rebased diff, obtain green required checks, merge, then install/promote a separately versioned binary and smoke-test its documented commands. |
+| P0 | Finish v0.1.2 release verification and stage the official draft. | Wait for macOS build, verify the final SHA256 manifest, smoke-test the assets, and inspect the staged draft. Publish after the repository's immutable-release setting is restored. |
 | P0 | Finish proof for new CLI/API/ACP/command paths. | CI currently covers extensive process/parity fixtures, auth, persistence, cancellation, and errors. Remaining API disconnect/shutdown and complete malformed/oversized/concurrency matrix needs explicit coverage and operator smoke tests. |
 | P1 | Close parity for each of the 35 Python command rows. | Every retained command has differential tests for args, stdout/stderr, exit code, errors and state; each retirement has a tested replacement or documented AI/safety rationale. |
 | P1 | Complete config and persistence parity. | Differential fixtures cover precedence, malformed files, environment, symlinks, locking, permissions, interrupted writes, and recovered chat state. |
