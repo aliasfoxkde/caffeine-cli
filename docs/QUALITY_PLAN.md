@@ -8,7 +8,7 @@ Audit date: 2026-12-28. Product: Caffeine-cli. Repository: `aliasfoxkde/caffeine
 - Installed Rust command surface still comes from the separately promoted 0.1.1 binary; PR #45 adds the broader command/API/ACP work. The Python `a0lite` install and state remain separate.
 - Release `v0.1.0.11be3d634694b44e84ee61de2563932368031bd5` is the latest published release. Draft `v0.1.1.2d99ecfa86b85f0e0ed661ef3ba2fe3a8b5cf1a0` has Linux x86_64 binary/DEB, Windows x86_64, macOS x86_64/arm64, and SHA-256 assets. It remains a draft; it is not the current feature branch.
 - The local Amortyx wrapper is separate from the official release and does not call the base CLI. Its loopback fixture passes; live checks from this host found Fedora `192.168.0.202:8082` refusing connections and T5500 `192.168.0.203:8082` timing out. Its setup-specific endpoints and use are documented in `src/STACK_ADAPTERS.md`.
-- PR #45 (`analysis/rust-rewrite-gaps`, head `5a59bd8`) is rebased onto current main `7de82d4`. CI run `52212818389` passed Rust checks (format, tests, Clippy, optimized release build), Python 3.12/3.13, and Windows path contracts; CodeQL run `52212818376` passed all languages. The PR is mergeable. Merge and promotion remain open.
+- PR #45 (`analysis/rust-rewrite-gaps`, head `7778c6a`) is rebased onto current main `7de82d4`. CI run `52213474031` passed Rust checks (format, tests, Clippy, optimized release build), Python 3.12/3.13, and Windows path contracts; CodeQL run `52213474035` passed all languages. The PR is mergeable. Merge and promotion remain open.
 - The 35-row Python command inventory maps 22 commands to native code and documents 13 retirements. This mapping is not behavioral parity: exact success/error/side-effect fixtures remain open.
 - Personal `.env` values support redacted show/get, bounded stdin-only set, and forget with locked private writes. Full Python config precedence and error parity remain open.
 - Plugin discovery and Python conversion inspection are read-only. Native plugin execution and capability-bearing workers are not implemented. The native runtime does not yet provide Amortyx dynamic routing or OpenCodifier decision calls.
@@ -17,9 +17,9 @@ Audit date: 2026-12-28. Product: Caffeine-cli. Repository: `aliasfoxkde/caffeine
 ## Verification observed for the active branch
 
 - Python oracle: `uv run python -m unittest discover -t . tests` — 100 tests passed.
-- Rust format, tests, Clippy, and optimized locked release build — passed in PR #45 CI run `52212818389`.
-- Python 3.12/3.13 and Windows path contract — passed in CI run `52212818389`.
-- CodeQL Rust, Python, and Actions — passed in run `52212818376`.
+- Rust format, tests, Clippy, and optimized locked release build — passed in PR #45 CI run `52213474031`.
+- Python 3.12/3.13 and Windows path contract — passed in CI run `52213474031`.
+- CodeQL Rust, Python, and Actions — passed in run `52213474035`.
 - The local Harness a0lite profiles require the canonical checkout root and reject the nested feature worktree. GitHub PR CI is the observed validation for this branch; no direct Cargo build bypass was used.
 
 Rust profiles must run through backend-fixed. If local resource admission blocks them, keep the check marked blocked and use PR CI; do not build around the Harness lease or report an unrun check as passing.
