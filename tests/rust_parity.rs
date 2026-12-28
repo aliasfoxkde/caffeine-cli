@@ -2516,9 +2516,9 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]
-        usage: Option<serde_json::Value>,
+        usage: Option<serde::de::IgnoredAny>,
         #[serde(default)]
-        events: Option<Vec<serde_json::Value>>,
+        events: Option<serde::de::IgnoredAny>,
         #[serde(default)]
         ok: Option<bool>,
     }
@@ -2549,7 +2549,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         #[serde(default)]
         turns: Option<u64>,
         #[serde(default)]
-        usage: Option<serde_json::Value>,
+        usage: Option<serde::de::IgnoredAny>,
     }
 
     #[derive(serde::Deserialize)]
@@ -2557,13 +2557,13 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     struct ApiTestMessage {
         role: String,
         #[serde(default)]
-        content: Option<serde_json::Value>,
+        content: Option<serde::de::IgnoredAny>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
         tool_call_id: Option<String>,
         #[serde(default)]
-        tool_calls: Option<Vec<serde_json::Value>>,
+        tool_calls: Option<serde::de::IgnoredAny>,
     }
 
     use std::io::{BufRead, BufReader, Read, Write};
