@@ -2483,6 +2483,89 @@ fn cancellation_stops_a_terminal_tool_and_saves_its_result()
 
 #[test]
 fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ApiTestResponse {
+        #[serde(default)]
+        runtime: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        runtime_status: Option<String>,
+        #[serde(default)]
+        commands: Option<Vec<String>>,
+        #[serde(default)]
+        capabilities: Option<std::collections::HashMap<String, bool>>,
+        #[serde(default)]
+        error: Option<ApiTestError>,
+        #[serde(default)]
+        session: Option<ApiTestSession>,
+        #[serde(default)]
+        sessions: Option<Vec<ApiTestSession>>,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        messages: Option<Vec<ApiTestMessage>>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        usage: Option<serde_json::Value>,
+        #[serde(default)]
+        events: Option<Vec<serde_json::Value>>,
+        #[serde(default)]
+        ok: Option<bool>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct ApiTestError {
+        code: String,
+        message: String,
+        retryable: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct ApiTestSession {
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        created_at: Option<String>,
+        #[serde(default)]
+        updated_at: Option<String>,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        turns: Option<u64>,
+        #[serde(default)]
+        usage: Option<serde_json::Value>,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct ApiTestMessage {
+        role: String,
+        #[serde(default)]
+        content: Option<serde_json::Value>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        tool_call_id: Option<String>,
+        #[serde(default)]
+        tool_calls: Option<Vec<serde_json::Value>>,
+    }
+
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::Stdio;
@@ -2583,7 +2666,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
                    path: &str,
                    bearer: Option<&str>,
                    body: Option<&serde_json::Value>|
-     -> Result<(u16, serde_json::Value), Box<dyn std::error::Error>> {
+     -> Result<(u16, ApiTestResponse), Box<dyn std::error::Error>> {
         let mut stream = TcpStream::connect(&address)?;
         let body = body
             .map(serde_json::to_vec)
@@ -2600,7 +2683,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         write!(stream, "\r\n")?;
         stream.write_all(&body)?;
         stream.flush()?;
-        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
         let mut response = Vec::new();
         stream
             .take((MAX_RESPONSE_BYTES + 1) as u64)
@@ -2620,23 +2703,13 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
             .and_then(|code| code.parse::<u16>().ok())
             .ok_or("missing HTTP status")?;
         let body = &response[split + 4..];
-        let value = if body.is_empty() {
-            serde_json::Value::Null
-        } else {
-            let value: serde_json::Value = serde_json::from_slice(body)?;
-            if !value.is_object() {
-                return Err("API test response body must be a JSON object".into());
-            }
-            if status >= 400
-                && value
-                    .get("error")
-                    .and_then(|error| error.get("code"))
-                    .is_none()
-            {
-                return Err("API error response is missing its error code".into());
-            }
-            value
-        };
+        if body.len() > MAX_RESPONSE_BYTES {
+            return Err("API JSON body exceeded the 1 MiB limit".into());
+        }
+        let value: ApiTestResponse = serde_json::from_slice(body)?;
+        if status >= 400 && value.error.is_none() {
+            return Err("API error response is missing its error code".into());
+        }
         Ok((status, value))
     };
 
@@ -2644,21 +2717,24 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     assert_eq!(status, 401);
     let (status, value) = request("GET", "/v1/status", Some(token), None)?;
     assert_eq!(status, 200);
-    assert_eq!(value["capabilities"]["api"], true);
+    assert_eq!(
+        value
+            .capabilities
+            .as_ref()
+            .and_then(|capabilities| capabilities.get("api")),
+        Some(&true)
+    );
     let (status, created) = request("POST", "/v1/sessions", Some(token), None)?;
     assert_eq!(status, 200);
-    let session_id = created["session"]["id"]
-        .as_str()
-        .ok_or("missing session id")?
-        .to_owned();
+    let session_id = created.session.ok_or("missing session object")?.id;
     let (status, turned) = request(
         "POST",
         &format!("/v1/sessions/{session_id}/turns"),
         Some(token),
         Some(&serde_json::json!({"text":"hello"})),
     )?;
-    assert_eq!(status, 200, "{turned}");
-    assert_eq!(turned["text"], "api answer");
+    assert_eq!(status, 200);
+    assert_eq!(turned.text.as_deref(), Some("api answer"));
     let (status, stored) = request(
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -2667,20 +2743,18 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     )?;
     assert_eq!(status, 200);
     assert!(
-        stored["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["role"] == "assistant")
+        stored
+            .messages
+            .as_ref()
+            .is_some_and(|messages| messages.iter().any(|message| message.role == "assistant"))
     );
     let (status, listed) = request("GET", "/v1/sessions", Some(token), None)?;
     assert_eq!(status, 200);
     assert!(
-        listed["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|session| session["id"] == session_id)
+        listed
+            .sessions
+            .as_ref()
+            .is_some_and(|sessions| sessions.iter().any(|session| session.id == session_id))
     );
     let (status, stateless) = request(
         "POST",
@@ -2688,8 +2762,8 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         Some(token),
         Some(&serde_json::json!({"text":"one shot"})),
     )?;
-    assert_eq!(status, 200, "{stateless}");
-    assert_eq!(stateless["text"], "stateless answer");
+    assert_eq!(status, 200);
+    assert_eq!(stateless.text.as_deref(), Some("stateless answer"));
     let (status, denied) = request(
         "POST",
         "/v1/turn",
@@ -2697,7 +2771,10 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         Some(&serde_json::json!({"text":"x","tools":true})),
     )?;
     assert_eq!(status, 403);
-    assert_eq!(denied["error"]["code"], "tool_execution_disabled");
+    assert_eq!(
+        denied.error.as_ref().map(|error| error.code.as_str()),
+        Some("tool_execution_disabled")
+    );
     let (status, removed) = request(
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -2705,7 +2782,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         None,
     )?;
     assert_eq!(status, 200);
-    assert_eq!(removed["ok"], true);
+    assert_eq!(removed.ok, Some(true));
 
     child.kill()?;
     let _ = child.wait();
