@@ -2539,9 +2539,9 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
-        created_at: Option<String>,
+        created_at: Option<u64>,
         #[serde(default)]
-        updated_at: Option<String>,
+        updated_at: Option<u64>,
         #[serde(default)]
         provider: Option<String>,
         #[serde(default)]
