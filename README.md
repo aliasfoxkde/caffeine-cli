@@ -33,13 +33,24 @@ caffeine config forget /providers/local/key
 
 Configuration writes are capped at 1 MiB. JSON Pointer escapes use `~1` for `/` and `~0` for `~`; array paths use numeric indexes and `-` to append.
 
+Manage personal `.env` credentials without putting values in process arguments. `set` reads one value from stdin; `show` and `get` redact values:
+
+```sh
+read -rs -p 'API key: ' LOCAL_API_KEY
+printf '\n'
+printf '%s\n' "$LOCAL_API_KEY" | caffeine config env set LOCAL_API_KEY --stdin
+unset LOCAL_API_KEY
+caffeine config env show
+caffeine config env forget LOCAL_API_KEY
+```
+
 Manage project trust and local configuration with `caffeine trust [off]`, `caffeine init [shared]`, and `caffeine info [--json]`. `caffeine plugins [list] [--json]` shows discovered plugin manifests; `plugins on|off <author/repo>` changes discovery switches, and `plugins inspect <absolute-path> [--json]` reports Python hooks and capabilities for manual conversion review. Plugin execution remains disabled. `caffeine sessions` lists chats locked by another process, `caffeine tips` lists tips from trusted roots, and `caffeine cleanup [days]` deletes old chats. Context commands are `caffeine context [<compact at> <limit>] [--json]`, `caffeine compact <id> [what to keep]`, and the interactive `/context` and `/compact` commands.
 
 Run `caffeine mcp` to serve the MCP stdio transport. It supports the [2026-07-28 stateless protocol](https://modelcontextprotocol.io/specification/2026-07-28) and the 2025-11-25 initialize handshake, and advertises `caffeine_status`, `caffeine_models`, and `caffeine_ask`. MCP ask calls do not enable local shell execution; shell tools remain available only through an explicit CLI `--tools` grant. Configure this command as a stdio server in the MCP client. An MCP `notifications/cancelled` request stops an in-flight ask or model call and suppresses its response.
 
 Run `caffeine acp` to serve the Agent Client Protocol over stdio. It supports `initialize`, `session/new`, `session/resume`, `session/prompt`, `session/cancel`, and `session/set_config_option` for the model. Run `caffeine serve [--port <port>] [--allow-tools]` to start the loopback-only HTTP API at `127.0.0.1` with a bearer token. Set `CAFFEINE_API_TOKEN` (at least 16 characters) or let the server generate one and print it to stderr. Requests use `Authorization: Bearer <token>` and are limited to 1 MiB. The API exposes `/v1/status`, `/v1/models`, `/v1/turn`, and `/v1/sessions` plus `/v1/sessions/<id>` and `/v1/sessions/<id>/turns`. Local shell execution through the API requires `--allow-tools` at server start.
 
-Native Rust state uses a separate `$HOME/.caffeine-cli` directory. `caffeine models` reads `$CAFFEINE_HOME/config/.a0lite/config.json` and its `.env`; process environment values take precedence. The local `caffeine-amortyx` wrapper selects the Amortyx provider/model and a separate state home. It does not load credentials; configure the provider key through the normal native environment or config path. Neither launcher replaces `a0lite` or `a0`.
+Native Rust state uses a separate `$HOME/.caffeine-cli` directory. `caffeine models` reads `$CAFFEINE_HOME/config/.a0lite/config.json` and its `.env`; process environment values take precedence. The machine-local `caffeine-amortyx` wrapper is a separate direct client for Fedora (`192.168.0.202:8082`) and T5500 (`192.168.0.203:8082`); it lists live models, saves an explicit selection, and sends chat requests without invoking `caffeine`. It uses its own state home. Neither launcher replaces `a0lite` or `a0`.
 
 ## Build and verify
 

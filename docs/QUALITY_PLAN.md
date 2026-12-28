@@ -8,10 +8,11 @@ Audit date: 2026-12-28. Product: Caffeine-cli. Repository: `aliasfoxkde/caffeine
 - Published Rust command surface: version/help/status, provider/model selection, JSON config, ask/chat, MCP stdio, and `pipe --check`. The current installed binary reports version 0.1.1 and is installed separately from `a0lite`.
 - Release `v0.1.0.11be3d634694b44e84ee61de2563932368031bd5` is the latest published release. Draft `v0.1.1.2d99ecfa86b85f0e0ed661ef3ba2fe3a8b5cf1a0` has Linux x86_64 binary/DEB, Windows x86_64, macOS x86_64/arm64, and SHA-256 assets. It remains a draft; it is not the current feature branch.
 - The local Amortyx wrapper is separate from the official release and does not call the base CLI. Its setup-specific endpoints and use are documented in `src/STACK_ADAPTERS.md`.
-- The active `analysis/rust-rewrite-gaps` branch adds native command families, API, ACP, and shared runtime work. It is based before main commits #37–#42 and has not passed its full Rust verification. Integrate current main before landing.
+- The active `analysis/rust-rewrite-gaps` branch adds native command families, API, ACP, and shared runtime work, rebased onto current main. It has not passed its full Rust verification.
 - The 35-row Python command inventory maps 22 commands to native code and documents 13 retirements. This mapping is not behavioral parity: exact success/error/side-effect fixtures remain open.
+- Personal `.env` values support redacted show/get, bounded stdin-only set, and forget with locked private writes. Full Python config precedence and error parity remain open.
 - Plugin discovery and Python conversion inspection are read-only. Native plugin execution and capability-bearing workers are not implemented. The native runtime does not yet provide Amortyx dynamic routing or OpenCodifier decision calls.
-- The measured 51.3x median and 67.6% peak-RSS reduction applies only to the isolated `pipe --check` dispatch benchmark. It is not an agent-task speedup claim.
+- The measured `pipe --check` dispatch benchmark ran 50 interleaved source/release pairs. Python p50/p95 were 171.674/192.150 ms with 28,876 KiB peak RSS; Rust was 3.348/4.024 ms with 9,364 KiB peak RSS. That is 51.3x median dispatch speed and 67.6% lower peak RSS on this no-model command only. It is not an agent-task speedup claim.
 
 ## Verification observed for the active branch
 
