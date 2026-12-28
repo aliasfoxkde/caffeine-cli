@@ -2600,8 +2600,14 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         write!(stream, "\r\n")?;
         stream.write_all(&body)?;
         stream.flush()?;
+        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
         let mut response = Vec::new();
-        stream.read_to_end(&mut response)?;
+        stream
+            .take((MAX_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut response)?;
+        if response.len() > MAX_RESPONSE_BYTES {
+            return Err("API test response exceeded the 4 MiB limit".into());
+        }
         let split = response
             .windows(4)
             .position(|part| part == b"\r\n\r\n")
@@ -2613,10 +2619,23 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
             .ok_or("missing HTTP status")?;
-        let value = if response[split + 4..].is_empty() {
+        let body = &response[split + 4..];
+        let value = if body.is_empty() {
             serde_json::Value::Null
         } else {
-            serde_json::from_slice(&response[split + 4..])?
+            let value: serde_json::Value = serde_json::from_slice(body)?;
+            if !value.is_object() {
+                return Err("API test response body must be a JSON object".into());
+            }
+            if status >= 400
+                && value
+                    .get("error")
+                    .and_then(|error| error.get("code"))
+                    .is_none()
+            {
+                return Err("API error response is missing its error code".into());
+            }
+            value
         };
         Ok((status, value))
     };

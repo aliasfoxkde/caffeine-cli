@@ -5,10 +5,10 @@ Audit date: 2026-12-28. Product: Caffeine-cli. Repository: `aliasfoxkde/caffeine
 ## Current state
 
 - The Python `a0lite/` tree remains the behavioral oracle and standalone executable. Caffeine does not launch Python as a fallback.
-- Published Rust command surface: version/help/status, provider/model selection, JSON config, ask/chat, MCP stdio, and `pipe --check`. The current installed binary reports version 0.1.1 and is installed separately from `a0lite`.
+- Installed Rust command surface includes the independently promoted 0.1.1 binary; the broader command/API/ACP work is on PR #45 and must be merged and promoted before the installed binary has that surface. The Python `a0lite` install and state remain separate.
 - Release `v0.1.0.11be3d634694b44e84ee61de2563932368031bd5` is the latest published release. Draft `v0.1.1.2d99ecfa86b85f0e0ed661ef3ba2fe3a8b5cf1a0` has Linux x86_64 binary/DEB, Windows x86_64, macOS x86_64/arm64, and SHA-256 assets. It remains a draft; it is not the current feature branch.
 - The local Amortyx wrapper is separate from the official release and does not call the base CLI. Its setup-specific endpoints and use are documented in `src/STACK_ADAPTERS.md`.
-- The active `analysis/rust-rewrite-gaps` branch adds native command families, API, ACP, and shared runtime work, rebased onto current main. It has not passed its full Rust verification.
+- PR #45 (`analysis/rust-rewrite-gaps`, head `231476aa`) is rebased onto current main `7de82d4`. CI run `52209072353` passed Rust checks, Python 3.12/3.13, and Windows path contracts. CodeQL Rust analysis is still in progress. The branch is mergeable and has no local changes. PR review/merge and promotion are still open.
 - The 35-row Python command inventory maps 22 commands to native code and documents 13 retirements. This mapping is not behavioral parity: exact success/error/side-effect fixtures remain open.
 - Personal `.env` values support redacted show/get, bounded stdin-only set, and forget with locked private writes. Full Python config precedence and error parity remain open.
 - Plugin discovery and Python conversion inspection are read-only. Native plugin execution and capability-bearing workers are not implemented. The native runtime does not yet provide Amortyx dynamic routing or OpenCodifier decision calls.
@@ -17,10 +17,10 @@ Audit date: 2026-12-28. Product: Caffeine-cli. Repository: `aliasfoxkde/caffeine
 ## Verification observed for the active branch
 
 - Python oracle: `uv run python -m unittest discover -t . tests` — 100 tests passed.
-- Rust format: managed Harness `cargo-fmt` — passed after formatting.
-- Rust tests: managed Harness `cargo-test` — stopped by the storage guard because free space fell below the required 40 GiB. GitHub PR #45 Rust tests passed.
-- Clippy: PR #45 found one dead `ProviderMessage` enum after provider cancellation moved to the shared cancellable client; the unused enum has been removed and Clippy must be rerun.
-- Release build: not yet verified against the active branch. Windows path contract and Python 3.12/3.13 passed in PR #45; CodeQL was still running at this audit update.
+- Rust format: managed Harness `cargo-fmt` — passed on the integrated branch.
+- Rust tests, Clippy, and optimized locked release build: PR #45 Rust checks — passed in CI run `52209072353`. Local Harness test execution was blocked by its 40 GiB free-space admission guard, so no local bypass was used.
+- Python 3.12/3.13, Windows path contracts, and review workflow — passed in CI run `52209072353`.
+- CodeQL Rust analysis — pending at this audit update; other CodeQL language jobs completed successfully or neutrally.
 
 Rust profiles must run through backend-fixed. If local resource admission blocks them, keep the check marked blocked and use PR CI; do not build around the Harness lease or report an unrun check as passing.
 
@@ -28,11 +28,11 @@ Rust profiles must run through backend-fixed. If local resource admission blocks
 
 | Priority | Work | Acceptance evidence |
 |---|---|---|
-| P0 | Integrate the active branch with current `main`, retaining existing cancellation/provider/config changes. | Conflict-reviewed merge; format, tests, Clippy and release build pass in Harness or PR CI. |
-| P0 | Prove new CLI/API/ACP/command paths. | Isolated process tests cover success, malformed input, auth denial, bounded frames, cancellation, persistence, and errors; status/help agree with behavior. |
+| P0 | Merge and promote PR #45 after all required checks complete. | Review the rebased diff, obtain green required checks, merge, then install/promote a separately versioned binary and smoke-test its documented commands. |
+| P0 | Finish proof for new CLI/API/ACP/command paths. | CI currently covers extensive process/parity fixtures, auth, persistence, cancellation, and errors. Remaining API disconnect/shutdown and complete malformed/oversized/concurrency matrix needs explicit coverage and operator smoke tests. |
 | P1 | Close parity for each of the 35 Python command rows. | Every retained command has differential tests for args, stdout/stderr, exit code, errors and state; each retirement has a tested replacement or documented AI/safety rationale. |
 | P1 | Complete config and persistence parity. | Differential fixtures cover precedence, malformed files, environment, symlinks, locking, permissions, interrupted writes, and recovered chat state. |
-| P1 | Harden API/ACP operations. | API concurrency and request limits, session isolation, cancellation/disconnect behavior, stdio purity, and shutdown are tested. API request cancellation is currently absent. |
+| P1 | Harden API/ACP operations. | API concurrency and request limits, session isolation, cancellation/disconnect behavior, stdio purity, and shutdown are tested. API request-scoped cancellation and client-disconnect behavior remain unverified. |
 | P1 | Finish extension safety. | Declarative rules load deterministically; executable plugins stay disabled until approvals, capability broker, OS isolation and resource limits are implemented and tested. |
 | P1 | Finish stack routing. | Amortyx/OpenCodifier routes have typed selection/failure outcomes and fixture coverage; no silent provider switch. |
 | P2 | Prove performance and reliability. | Reproducible same-task campaign reports task success, latency distributions, RSS, CPU, binary size, and provider wait separately. |
