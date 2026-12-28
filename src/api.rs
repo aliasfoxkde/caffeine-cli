@@ -261,8 +261,13 @@ fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError> {
         .next()
         .unwrap_or_default()
         .to_owned();
-    if parts.next().is_none() {
-        return Err(RequestError::BadRequest("missing HTTP version".to_owned()));
+    let version = parts
+        .next()
+        .ok_or_else(|| RequestError::BadRequest("missing HTTP version".to_owned()))?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1") || parts.next().is_some() {
+        return Err(RequestError::BadRequest(
+            "unsupported HTTP request line".to_owned(),
+        ));
     }
     let mut headers = HashMap::new();
     let mut header_bytes = line.len() + 2;
@@ -282,7 +287,22 @@ fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError> {
         let Some((name, value)) = line.split_once(':') else {
             return Err(RequestError::BadRequest("malformed header".to_owned()));
         };
-        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|byte| !byte.is_ascii_alphanumeric() && !b"!#$%&'*+-.^_`|~".contains(&byte))
+        {
+            return Err(RequestError::BadRequest("invalid header name".to_owned()));
+        }
+        let name = name.to_ascii_lowercase();
+        if headers.insert(name, value.trim().to_owned()).is_some() {
+            return Err(RequestError::BadRequest("duplicate header".to_owned()));
+        }
+    }
+    if headers.contains_key("transfer-encoding") {
+        return Err(RequestError::BadRequest(
+            "Transfer-Encoding is unsupported".to_owned(),
+        ));
     }
     let length = match headers.get("content-length") {
         Some(value) => value
@@ -571,5 +591,46 @@ mod tests {
         assert_eq!(first.len(), 64);
         assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn request_parser_rejects_ambiguous_or_unsupported_framing() {
+        for request in [
+            "POST /v1/turn HTTP/2\r\nContent-Length: 0\r\n\r\n",
+            "POST /v1/turn HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            "POST /v1/turn HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST /v1/turn HTTP/1.1\r\nContent-Length: invalid\r\n\r\n",
+        ] {
+            let error = read_request(&mut io::Cursor::new(request.as_bytes()))
+                .expect_err("ambiguous framing must fail closed");
+            assert!(matches!(error, RequestError::BadRequest(_)), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn request_parser_bounds_headers_and_body_before_reading_payload() {
+        let oversized_body = format!(
+            "POST /v1/turn HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            BODY_LIMIT + 1
+        );
+        assert!(matches!(
+            read_request(&mut io::Cursor::new(oversized_body.as_bytes())),
+            Err(RequestError::TooLarge(BODY_LIMIT))
+        ));
+
+        let oversized_header = format!("GET / HTTP/1.1\r\nX-Pad: {}", "x".repeat(HEADER_LIMIT));
+        assert!(matches!(
+            read_request(&mut io::Cursor::new(oversized_header.as_bytes())),
+            Err(RequestError::TooLarge(HEADER_LIMIT))
+        ));
+    }
+
+    #[test]
+    fn request_parser_rejects_truncated_body() {
+        let request = b"POST /v1/turn HTTP/1.1\r\nContent-Length: 5\r\n\r\n{}";
+        assert!(matches!(
+            read_request(&mut io::Cursor::new(request)),
+            Err(RequestError::BadRequest(_))
+        ));
     }
 }
