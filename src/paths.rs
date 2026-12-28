@@ -3,6 +3,44 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Resolve bundled resources at runtime. Never use the build-time source path.
+///
+/// Order: an explicit `CAFFEINE_INSTALL_ROOT`, `$EXE/a0lite`, a share layout,
+/// then a bounded walk from the executable directory for repository development.
+/// A missing resource tree falls back to `$EXE/a0lite` so embedded prompts still work.
+pub fn install_root() -> PathBuf {
+    if let Some(path) = env::var_os("CAFFEINE_INSTALL_ROOT") {
+        let path = PathBuf::from(path);
+        if path.join("config.json").is_file() {
+            return path;
+        }
+    }
+    let Ok(executable) = env::current_exe() else {
+        return PathBuf::from("a0lite");
+    };
+    let Some(directory) = executable.parent() else {
+        return PathBuf::from("a0lite");
+    };
+    let direct = directory.join("a0lite");
+    if direct.join("config.json").is_file() {
+        return direct;
+    }
+    if directory.join("config.json").is_file() {
+        return directory.to_path_buf();
+    }
+    let share = directory.join("../share/caffeine-cli/a0lite");
+    if share.join("config.json").is_file() {
+        return share;
+    }
+    for ancestor in directory.ancestors().skip(1).take(5) {
+        let candidate = ancestor.join("a0lite");
+        if candidate.join("config.json").is_file() {
+            return candidate;
+        }
+    }
+    direct
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub user_home: PathBuf,
@@ -81,6 +119,35 @@ impl Paths {
             .unwrap_or_default()
     }
 
+    pub fn set_trust(&self, project: &Path, trusted: bool) -> Result<(), String> {
+        if !project.is_absolute() {
+            return Err("trusted project path must be absolute".to_owned());
+        }
+        match fs::symlink_metadata(&self.state_home) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err("CAFFEINE_HOME must be a real directory, not a symlink".to_owned());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.state_home)
+                    .map_err(|error| format!("{}: {error}", self.state_home.display()))?;
+            }
+            Err(error) => return Err(format!("{}: {error}", self.state_home.display())),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.state_home, fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("{}: {error}", self.state_home.display()))?;
+        }
+        let mut answers = self.trust_answers();
+        answers.insert(project.to_string_lossy().into_owned(), Value::Bool(trusted));
+        let contents = serde_json::to_vec_pretty(&Value::Object(answers))
+            .map_err(|error| error.to_string())?;
+        crate::atomic_file::write(&self.state_home.join("trust.json"), &contents)
+            .map_err(|error| format!("{}: {error}", self.state_home.display()))
+    }
+
     pub fn roots(
         &self,
         cwd: &Path,
@@ -127,7 +194,10 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct TempDirectory(PathBuf);
 
@@ -137,8 +207,11 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let path =
-                env::temp_dir().join(format!("a0lite-path-test-{}-{stamp}", std::process::id()));
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "a0lite-path-test-{}-{stamp}-{sequence}",
+                std::process::id()
+            ));
             fs::create_dir_all(&path)?;
             Ok(Self(path))
         }

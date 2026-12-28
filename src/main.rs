@@ -1,3 +1,4 @@
+use caffeine_cli::provider::FailureKind;
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
 
@@ -23,21 +24,26 @@ fn fail(code: &str, message: &str, retryable: bool, output: ErrorOutput, status:
     ExitCode::from(status)
 }
 
-fn provider_failure(error: caffeine_cli::provider::ProviderError, output: ErrorOutput) -> ExitCode {
-    if error.kind == caffeine_cli::provider::FailureKind::Cancelled {
-        return fail("cancelled", &error.message, false, output, 130);
+fn provider_error_fields(kind: FailureKind) -> (&'static str, bool) {
+    match kind {
+        FailureKind::Retryable => ("provider_retryable", true),
+        FailureKind::Cancelled => ("cancelled", false),
+        FailureKind::Permanent => ("provider_error", false),
     }
-    let retryable = error.kind == caffeine_cli::provider::FailureKind::Retryable;
+}
+
+fn provider_failure(error: caffeine_cli::provider::ProviderError, output: ErrorOutput) -> ExitCode {
+    let (code, retryable) = provider_error_fields(error.kind);
     fail(
-        if retryable {
-            "provider_retryable"
-        } else {
-            "provider_error"
-        },
+        code,
         &error.message,
         retryable,
         output,
-        1,
+        if error.kind == FailureKind::Cancelled {
+            130
+        } else {
+            1
+        },
     )
 }
 
@@ -58,10 +64,10 @@ fn status(json: bool) -> ExitCode {
     } else {
         println!("Caffeine runtime: ready");
         println!(
-            "Native commands: ask, chat, config, help, mcp, model, models, provider, pipe, status"
+            "Native commands: acp, ask, chat, cleanup, compact, config, context, cwd, help, info, init, mcp, model, models, params, pipe, plugins, provider, reasoning, serve, sessions, status, tips, trust"
         );
         println!(
-            "Shell tools require an explicit `--tools` grant. Session routing, API/ACP, and plugin execution are unavailable."
+            "Shell tools require an explicit `--tools` grant. ACP is available over stdio; the local API requires a bearer token. Plugin execution and session routing are unavailable."
         );
     }
     ExitCode::SUCCESS
@@ -291,11 +297,210 @@ fn read_secret_stdin() -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "secret input must be valid UTF-8".to_owned())
 }
 
+fn ops_command(args: &[String]) -> Option<ExitCode> {
+    let command = args.first()?.as_str();
+    if !matches!(
+        command,
+        "trust" | "init" | "cleanup" | "tips" | "sessions" | "info" | "plugins"
+    ) {
+        return None;
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            return Some(fail(
+                "runtime_error",
+                &error.to_string(),
+                false,
+                ErrorOutput::Human,
+                1,
+            ));
+        }
+    };
+    let paths =
+        match caffeine_cli::paths::Paths::from_environment(caffeine_cli::paths::install_root()) {
+            Ok(paths) => paths,
+            Err(error) => return Some(fail("config_error", &error, false, ErrorOutput::Human, 1)),
+        };
+    let tail = &args[1..];
+    let result = match command {
+        "trust" => {
+            if tail.len() > 1 || tail.first().is_some_and(|value| value != "off") {
+                Err("usage: caffeine trust [off]".to_owned())
+            } else {
+                caffeine_cli::ops::trust(
+                    &paths,
+                    &cwd,
+                    tail.first().is_some_and(|value| value == "off"),
+                )
+            }
+        }
+        "init" => caffeine_cli::ops::init(&paths, &cwd, tail),
+        "cleanup" => caffeine_cli::ops::cleanup(&paths, tail),
+        "sessions" => {
+            if tail.is_empty() {
+                caffeine_cli::ops::sessions(&paths)
+            } else {
+                Err("usage: caffeine sessions".to_owned())
+            }
+        }
+        "tips" => {
+            if !tail.is_empty() {
+                Err("usage: caffeine tips".to_owned())
+            } else {
+                match load_base_snapshot() {
+                    Ok(snapshot) => caffeine_cli::ops::tips(&paths, &cwd, &snapshot),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+        "info" => {
+            if tail.len() > 1 || tail.first().is_some_and(|value| value != "--json") {
+                Err("usage: caffeine info [--json]".to_owned())
+            } else {
+                match load_base_snapshot() {
+                    Ok(snapshot) => caffeine_cli::ops::info(
+                        &paths,
+                        &cwd,
+                        &snapshot,
+                        tail.first().is_some_and(|value| value == "--json"),
+                    ),
+                    Err(error) => Err(error),
+                }
+            }
+        }
+        "plugins" => match load_base_snapshot() {
+            Ok(snapshot) => caffeine_cli::ops::plugins(&paths, &cwd, &snapshot, tail),
+            Err(error) => Err(error),
+        },
+        _ => return None,
+    };
+    match result {
+        Ok(output) => {
+            println!("{output}");
+            Some(ExitCode::SUCCESS)
+        }
+        Err(error) => Some(fail("command_error", &error, false, ErrorOutput::Human, 1)),
+    }
+}
+
+fn context_command(args: &[String]) -> Option<ExitCode> {
+    let command = args.first()?.as_str();
+    if !matches!(command, "context" | "compact") {
+        return None;
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            return Some(fail(
+                "runtime_error",
+                &error.to_string(),
+                false,
+                ErrorOutput::Human,
+                1,
+            ));
+        }
+    };
+    let paths =
+        match caffeine_cli::paths::Paths::from_environment(caffeine_cli::paths::install_root()) {
+            Ok(paths) => paths,
+            Err(error) => return Some(fail("config_error", &error, false, ErrorOutput::Human, 1)),
+        };
+    if command == "context" {
+        let output = ErrorOutput::Human;
+        let snapshot = match load_base_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => return Some(fail("config_error", &error, false, output, 1)),
+        };
+        let tail = &args[1..];
+        let json = tail.len() == 1 && tail[0] == "--json";
+        let counts = if json { &[][..] } else { tail };
+        let updates = match caffeine_cli::context::prepare_limits(&snapshot, counts) {
+            Ok(updates) => updates,
+            Err(message) => return Some(fail("invalid_arguments", &message, false, output, 2)),
+        };
+        if counts.is_empty() && !json && !tail.is_empty() {
+            return Some(fail(
+                "invalid_arguments",
+                "usage: caffeine context [<compact at> <limit>] [--json]",
+                false,
+                output,
+                2,
+            ));
+        }
+        let mut snapshot = snapshot;
+        if let Some(updates) = updates {
+            let root = match config_write_root() {
+                Ok(root) => root,
+                Err(error) => return Some(fail("config_error", &error, false, output, 1)),
+            };
+            if let Err(error) = caffeine_cli::config::set_values(&root, &updates) {
+                return Some(fail("config_write_error", &error, false, output, 1));
+            }
+            caffeine_cli::config::merge(&mut snapshot.settings, &updates);
+        }
+        let prompt = match load_base_snapshot() {
+            Ok(base) => caffeine_cli::agent::system_prompt(&base, &cwd).unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let messages: Vec<serde_json::Value> = Vec::new();
+        if json {
+            println!(
+                "{}",
+                caffeine_cli::context::report_json(&snapshot, &prompt, &messages)
+            );
+        } else {
+            println!(
+                "{}",
+                caffeine_cli::context::report(&snapshot, &prompt, &messages)
+            );
+        }
+        return Some(ExitCode::SUCCESS);
+    }
+    let output = ErrorOutput::Human;
+    let Some(id) = args.get(1) else {
+        return Some(fail(
+            "invalid_arguments",
+            "usage: caffeine compact <id> [what to keep]",
+            false,
+            output,
+            2,
+        ));
+    };
+    let mut chat = match caffeine_cli::chat_store::Chat::open(&paths.state_home, id) {
+        Ok(chat) => chat,
+        Err(error) => return Some(fail("chat_open_error", &error, false, output, 1)),
+    };
+    let mut snapshot = match load_base_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Some(fail("config_error", &error, false, output, 1)),
+    };
+    caffeine_cli::config::merge(&mut snapshot.settings, &chat.settings);
+    let runtime = match caffeine_cli::runtime::Runtime::from_snapshot(snapshot, &cwd) {
+        Ok(runtime) => runtime,
+        Err(error) => return Some(fail(error.code, &error.message, error.retryable, output, 1)),
+    };
+    let instructions = args[2..].join(" ");
+    match caffeine_cli::context::compact(
+        &runtime,
+        &mut chat.messages,
+        &instructions,
+        &paths.install_root,
+    ) {
+        Ok(message) => {
+            if let Err(error) = chat.save() {
+                return Some(fail("chat_save_error", &error, false, output, 1));
+            }
+            println!("{message}");
+            Some(ExitCode::SUCCESS)
+        }
+        Err(error) => Some(fail(error.code, &error.message, error.retryable, output, 1)),
+    }
+}
+
 fn config_write_root() -> Result<std::path::PathBuf, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let paths = caffeine_cli::paths::Paths::from_environment(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
-    )?;
+    let paths = caffeine_cli::paths::Paths::from_environment(caffeine_cli::paths::install_root())?;
     caffeine_cli::config::personal_write_root(&paths, &cwd, &paths.trust_answers())
 }
 
@@ -370,6 +575,464 @@ fn selection_command(args: &[String]) -> Option<ExitCode> {
     }
     println!("{}", prepared.output);
     Some(ExitCode::SUCCESS)
+}
+
+enum ChatCommand {
+    Respond(String),
+    Next,
+    Done,
+}
+
+fn emit_chat_error(jsonl: bool, code: &str, message: &str) {
+    if jsonl {
+        println!(
+            "{}",
+            serde_json::json!({"type":"error","code":code,"message":message,"retryable":false})
+        );
+    } else {
+        eprintln!("Error: {message}");
+    }
+}
+
+fn emit_chat_output(jsonl: bool, command: &str, output: &str) {
+    if jsonl {
+        println!(
+            "{}",
+            serde_json::json!({"type":"command_output","command":command,"output":output})
+        );
+    } else {
+        println!("{output}");
+    }
+}
+
+fn save_config_updates(updates: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let root = config_write_root()?;
+    caffeine_cli::config::set_values(&root, updates)
+}
+
+fn selection_error(error: caffeine_cli::selection::SelectionError) -> (&'static str, String, u8) {
+    use caffeine_cli::selection::SelectionError;
+    match error {
+        SelectionError::InvalidArguments(message) => ("invalid_arguments", message.to_owned(), 2),
+        SelectionError::EmptySelection => (
+            "invalid_arguments",
+            "selection must not be empty".to_owned(),
+            2,
+        ),
+        SelectionError::ProviderNotSelected => (
+            "provider_not_selected",
+            "No provider is set. Choose one with: provider <name>".to_owned(),
+            1,
+        ),
+        SelectionError::UnknownProvider(name) => {
+            ("unknown_provider", format!("Unknown provider: {name}"), 1)
+        }
+        SelectionError::ProviderConfiguration(error) => ("provider_config_error", error, 1),
+    }
+}
+
+fn goal_prompt(text: &str) -> String {
+    let path = caffeine_cli::paths::install_root().join("plugins/a0lite/goal/prompts/goal.md");
+    let template = std::fs::read_to_string(path).unwrap_or_else(|_| {
+        "Go on working toward this goal. It is the user's objective: keep all of it, and do not shrink it to what is easy or fits this turn.\n\n<goal>\n{goal}\n</goal>".to_owned()
+    });
+    template.replace("{goal}", text)
+}
+
+fn describe_goal(goal: Option<(String, String)>) -> String {
+    match goal {
+        Some((text, state)) => format!("Goal {state}: {text}"),
+        None => "No goal".to_owned(),
+    }
+}
+
+struct ChatCommandContext<'a> {
+    session: &'a mut caffeine_cli::chat_store::Chat,
+    snapshot: &'a mut caffeine_cli::config::Snapshot,
+    provider: &'a mut caffeine_cli::provider::Provider,
+    model: &'a mut String,
+    cwd: &'a mut std::path::PathBuf,
+    prompt: &'a mut String,
+}
+
+fn chat_command(text: &str, context: &mut ChatCommandContext<'_>, jsonl: bool) -> ChatCommand {
+    let session = &mut *context.session;
+    let snapshot = &mut *context.snapshot;
+    let provider = &mut *context.provider;
+    let model = &mut *context.model;
+    let cwd = &mut *context.cwd;
+    let prompt = &mut *context.prompt;
+    let Some(rest) = text.strip_prefix('/') else {
+        return ChatCommand::Respond(text.to_owned());
+    };
+    let (command, args) = rest
+        .split_once(char::is_whitespace)
+        .map_or((rest, ""), |(command, args)| (command, args.trim()));
+    let args_vec: Vec<String> = if args.is_empty() {
+        Vec::new()
+    } else {
+        vec![args.to_owned()]
+    };
+    match command {
+        "exit" | "quit" => return ChatCommand::Done,
+        "help" => match caffeine_cli::commands::render(false) {
+            Ok(output) => emit_chat_output(jsonl, "/help", &output),
+            Err(error) => emit_chat_error(jsonl, "runtime_error", &error.to_string()),
+        },
+        "continue" => {
+            if session.messages.is_empty() {
+                emit_chat_error(
+                    jsonl,
+                    "command_error",
+                    "There is no conversation to go on with",
+                );
+            } else {
+                return ChatCommand::Respond(String::new());
+            }
+        }
+        "params" => match caffeine_cli::params::prepare_params(&snapshot.settings, &args_vec) {
+            Ok(prepared) => {
+                if let Some(updates) = prepared.updates {
+                    if let Err(error) = save_config_updates(&updates) {
+                        emit_chat_error(jsonl, "config_write_error", &error);
+                    } else {
+                        caffeine_cli::config::merge(&mut snapshot.settings, &updates);
+                        emit_chat_output(jsonl, "/params", &prepared.output);
+                    }
+                } else {
+                    emit_chat_output(jsonl, "/params", &prepared.output);
+                }
+            }
+            Err(caffeine_cli::params::ParamsError::InvalidArguments(message)) => {
+                emit_chat_error(jsonl, "invalid_arguments", &message);
+            }
+            Err(caffeine_cli::params::ParamsError::Runtime(message)) => {
+                emit_chat_error(jsonl, "command_error", &message);
+            }
+        },
+        "reasoning" | "thinking" | "effort" => {
+            match caffeine_cli::params::prepare_reasoning(&snapshot.settings, &args_vec) {
+                Ok(prepared) => {
+                    if let Some(updates) = prepared.updates {
+                        if let Err(error) = save_config_updates(&updates) {
+                            emit_chat_error(jsonl, "config_write_error", &error);
+                        } else {
+                            caffeine_cli::config::merge(&mut snapshot.settings, &updates);
+                            emit_chat_output(jsonl, &format!("/{command}"), &prepared.output);
+                        }
+                    } else {
+                        emit_chat_output(jsonl, &format!("/{command}"), &prepared.output);
+                    }
+                }
+                Err(caffeine_cli::params::ParamsError::InvalidArguments(message)) => {
+                    emit_chat_error(jsonl, "invalid_arguments", &message);
+                }
+                Err(caffeine_cli::params::ParamsError::Runtime(message)) => {
+                    emit_chat_error(jsonl, "command_error", &message);
+                }
+            }
+        }
+        "model" => {
+            if args.is_empty() {
+                emit_chat_output(jsonl, "/model", model);
+            } else {
+                match caffeine_cli::selection::prepare(
+                    &snapshot.settings,
+                    &["model".to_owned(), args.to_owned()],
+                ) {
+                    Ok(Some(prepared)) => {
+                        if let Some(updates) = prepared.updates {
+                            if let Err(error) = save_config_updates(&updates) {
+                                emit_chat_error(jsonl, "config_write_error", &error);
+                            } else {
+                                caffeine_cli::config::merge(&mut snapshot.settings, &updates);
+                                *model = args.to_owned();
+                                emit_chat_output(
+                                    jsonl,
+                                    "/model",
+                                    &format!("Model changed to {args}"),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let (code, message, _) = selection_error(error);
+                        emit_chat_error(jsonl, code, &message);
+                    }
+                }
+            }
+        }
+        "provider" => {
+            if args.is_empty() {
+                emit_chat_output(jsonl, "/provider", &provider.name);
+            } else {
+                match caffeine_cli::selection::prepare(
+                    &snapshot.settings,
+                    &["provider".to_owned(), args.to_owned()],
+                ) {
+                    Ok(Some(prepared)) => {
+                        if let Some(updates) = prepared.updates {
+                            let mut candidate = snapshot.settings.clone();
+                            caffeine_cli::config::merge(&mut candidate, &updates);
+                            match caffeine_cli::provider::current(&serde_json::Value::Object(
+                                candidate.clone(),
+                            )) {
+                                Ok(new_provider) => {
+                                    if let Some(variable) =
+                                        missing_credential(&new_provider, snapshot)
+                                    {
+                                        emit_chat_error(
+                                            jsonl,
+                                            "missing_credential",
+                                            &format!(
+                                                "set the configured provider credential variable `{variable}`"
+                                            ),
+                                        );
+                                    } else if let Err(error) = save_config_updates(&updates) {
+                                        emit_chat_error(jsonl, "config_write_error", &error);
+                                    } else {
+                                        snapshot.settings = candidate;
+                                        *model = snapshot
+                                            .settings
+                                            .get("model")
+                                            .and_then(serde_json::Value::as_str)
+                                            .unwrap_or_default()
+                                            .to_owned();
+                                        *provider = new_provider;
+                                        emit_chat_output(
+                                            jsonl,
+                                            "/provider",
+                                            &format!("Provider changed to {args}"),
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    emit_chat_error(jsonl, "provider_config_error", &error.message)
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let (code, message, _) = selection_error(error);
+                        emit_chat_error(jsonl, code, &message);
+                    }
+                }
+            }
+        }
+        "title" => {
+            if args.is_empty() {
+                emit_chat_output(jsonl, "/title", session.title().unwrap_or("Untitled"));
+            } else {
+                session.set_title(Some(args));
+                match session.save() {
+                    Ok(()) => emit_chat_output(jsonl, "/title", args),
+                    Err(error) => emit_chat_error(jsonl, "chat_save_error", &error),
+                }
+            }
+        }
+        "goal" => {
+            let text = args.trim();
+            let word = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if word.is_empty() {
+                emit_chat_output(jsonl, "/goal", &describe_goal(session.goal()));
+            } else if let Some(amount) = word.strip_prefix("limit ") {
+                let rounds = amount.parse::<u64>().ok().filter(|rounds| *rounds > 0);
+                let Some(rounds) = rounds else {
+                    emit_chat_error(jsonl, "invalid_arguments", "usage: /goal limit <rounds>");
+                    return ChatCommand::Next;
+                };
+                let mut goal_settings = serde_json::Map::new();
+                goal_settings.insert("limit".to_owned(), serde_json::json!(rounds));
+                let mut updates = serde_json::Map::new();
+                updates.insert("goal".to_owned(), serde_json::Value::Object(goal_settings));
+                match save_config_updates(&updates) {
+                    Ok(()) => {
+                        caffeine_cli::config::merge(&mut snapshot.settings, &updates);
+                        emit_chat_output(
+                            jsonl,
+                            "/goal",
+                            &format!("A goal is paused after {rounds} rounds in a row"),
+                        );
+                    }
+                    Err(error) => emit_chat_error(jsonl, "config_write_error", &error),
+                }
+            } else if matches!(
+                word.as_str(),
+                "pause" | "resume" | "finish" | "fail" | "clear" | "edit"
+            ) {
+                let Some((goal_text, _)) = session.goal() else {
+                    emit_chat_error(jsonl, "command_error", "There is no goal");
+                    return ChatCommand::Next;
+                };
+                if word == "edit" {
+                    emit_chat_output(jsonl, "/goal", &goal_text);
+                } else if word == "clear" {
+                    session.set_goal(None);
+                    match session.save() {
+                        Ok(()) => emit_chat_output(jsonl, "/goal", "Goal cleared"),
+                        Err(error) => emit_chat_error(jsonl, "chat_save_error", &error),
+                    }
+                } else {
+                    let state = match word.as_str() {
+                        "pause" => "paused",
+                        "finish" => "finished",
+                        "fail" => "failed",
+                        _ => "active",
+                    };
+                    session.set_goal(Some((&goal_text, state)));
+                    match session.save() {
+                        Ok(()) => {
+                            emit_chat_output(jsonl, "/goal", &describe_goal(session.goal()));
+                            if state == "active" {
+                                return ChatCommand::Respond(goal_prompt(&goal_text));
+                            }
+                        }
+                        Err(error) => emit_chat_error(jsonl, "chat_save_error", &error),
+                    }
+                }
+            } else {
+                session.set_goal(Some((text, "active")));
+                match session.save() {
+                    Ok(()) => {
+                        emit_chat_output(jsonl, "/goal", &describe_goal(session.goal()));
+                        return ChatCommand::Respond(goal_prompt(text));
+                    }
+                    Err(error) => emit_chat_error(jsonl, "chat_save_error", &error),
+                }
+            }
+        }
+        "context" => match caffeine_cli::context::prepare_limits(snapshot, &args_vec) {
+            Ok(updates) => {
+                let mut failed = false;
+                if let Some(updates) = updates {
+                    if let Err(error) = save_config_updates(&updates) {
+                        emit_chat_error(jsonl, "config_write_error", &error);
+                        failed = true;
+                    } else {
+                        caffeine_cli::config::merge(&mut snapshot.settings, &updates);
+                    }
+                }
+                if !failed {
+                    emit_chat_output(
+                        jsonl,
+                        "/context",
+                        &caffeine_cli::context::report(snapshot, prompt, &session.messages),
+                    );
+                }
+            }
+            Err(message) => emit_chat_error(jsonl, "invalid_arguments", &message),
+        },
+        "compact" => {
+            if session.messages.is_empty() {
+                emit_chat_output(jsonl, "/compact", "Nothing to compact");
+            } else {
+                match caffeine_cli::runtime::Runtime::from_snapshot(snapshot.clone(), cwd) {
+                    Ok(runtime) => {
+                        match caffeine_cli::context::compact(
+                            &runtime,
+                            &mut session.messages,
+                            args,
+                            &caffeine_cli::paths::install_root(),
+                        ) {
+                            Ok(output) => match session.save() {
+                                Ok(()) => emit_chat_output(jsonl, "/compact", &output),
+                                Err(error) => emit_chat_error(jsonl, "chat_save_error", &error),
+                            },
+                            Err(error) => emit_chat_error(jsonl, error.code, &error.message),
+                        }
+                    }
+                    Err(error) => emit_chat_error(jsonl, error.code, &error.message),
+                }
+            }
+        }
+        "cwd" => {
+            if args.is_empty() {
+                emit_chat_output(jsonl, "/cwd", &cwd.display().to_string());
+            } else if let Err(error) = std::env::set_current_dir(expand_path(args)) {
+                emit_chat_error(jsonl, "cwd_error", &error.to_string());
+            } else {
+                match std::env::current_dir() {
+                    Err(error) => emit_chat_error(jsonl, "cwd_error", &error.to_string()),
+                    Ok(new_cwd) => match caffeine_cli::agent::system_prompt(snapshot, &new_cwd) {
+                        Err(error) => emit_chat_error(jsonl, "prompt_error", &error),
+                        Ok(new_prompt) => {
+                            *cwd = new_cwd;
+                            *prompt = new_prompt;
+                            emit_chat_output(
+                                jsonl,
+                                "/cwd",
+                                &format!("Working directory changed to {}", cwd.display()),
+                            );
+                        }
+                    },
+                }
+            }
+        }
+        "clear" => emit_chat_output(
+            jsonl,
+            "/clear",
+            "Use `caffeine chat clear <id>` from outside the chat.",
+        ),
+        _ => emit_chat_error(
+            jsonl,
+            "unknown_command",
+            &format!("unknown command: /{command}"),
+        ),
+    }
+    ChatCommand::Next
+}
+
+fn params_command(args: &[String]) -> Option<ExitCode> {
+    let command = args.first()?.as_str();
+    if !matches!(command, "params" | "reasoning") {
+        return None;
+    }
+    let output = ErrorOutput::Human;
+    let snapshot = match load_base_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Some(fail("config_error", &error, false, output, 1)),
+    };
+    let tail = &args[1..];
+    let prepared = match command {
+        "params" => caffeine_cli::params::prepare_params(&snapshot.settings, tail),
+        "reasoning" => caffeine_cli::params::prepare_reasoning(&snapshot.settings, tail),
+        _ => return None,
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(caffeine_cli::params::ParamsError::InvalidArguments(message)) => {
+            return Some(fail("invalid_arguments", &message, false, output, 2));
+        }
+        Err(caffeine_cli::params::ParamsError::Runtime(message)) => {
+            return Some(fail("command_error", &message, false, output, 1));
+        }
+    };
+    if let Some(updates) = prepared.updates {
+        let root = match config_write_root() {
+            Ok(root) => root,
+            Err(error) => return Some(fail("config_error", &error, false, output, 1)),
+        };
+        if let Err(error) = caffeine_cli::config::set_values(&root, &updates) {
+            return Some(fail("config_write_error", &error, false, output, 1));
+        }
+    }
+    println!("{}", prepared.output);
+    Some(ExitCode::SUCCESS)
+}
+
+fn expand_path(value: &str) -> std::path::PathBuf {
+    if value == "~" {
+        return std::env::var_os("HOME")
+            .map_or_else(|| std::path::PathBuf::from(value), std::path::PathBuf::from);
+    }
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
+    std::path::PathBuf::from(value)
 }
 
 fn read_chat_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
@@ -520,16 +1183,15 @@ fn chat(
     } else {
         ErrorOutput::Human
     };
-    let cwd = match std::env::current_dir() {
+    let mut cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => return fail("runtime_error", &error.to_string(), false, error_output, 1),
     };
-    let paths = match caffeine_cli::paths::Paths::from_environment(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
-    ) {
-        Ok(paths) => paths,
-        Err(error) => return fail("config_error", &error, false, error_output, 1),
-    };
+    let paths =
+        match caffeine_cli::paths::Paths::from_environment(caffeine_cli::paths::install_root()) {
+            Ok(paths) => paths,
+            Err(error) => return fail("config_error", &error, false, error_output, 1),
+        };
     let mut session = match id {
         Some(id) => match caffeine_cli::chat_store::Chat::open(&paths.state_home, id) {
             Ok(chat) => Some(chat),
@@ -541,12 +1203,12 @@ fn chat(
         caffeine_cli::config::merge(&mut snapshot.settings, &session.settings);
     }
     caffeine_cli::config::apply_launch_overrides(&mut snapshot, launch.config.as_ref());
-    let prompt = match caffeine_cli::agent::system_prompt(&snapshot, &cwd) {
+    let mut prompt = match caffeine_cli::agent::system_prompt(&snapshot, &cwd) {
         Ok(prompt) => prompt,
         Err(error) => return fail("prompt_error", &error, false, error_output, 1),
     };
     let settings = serde_json::Value::Object(snapshot.settings.clone());
-    let (provider, model) = match caffeine_cli::provider::selected(&settings) {
+    let (mut provider, mut model) = match caffeine_cli::provider::selected(&settings) {
         Ok(selected) => selected,
         Err(error) => return provider_failure(error, error_output),
     };
@@ -578,92 +1240,216 @@ fn chat(
         }
     };
     let mut session = session.expect("chat is open");
-    let cancellation = caffeine_cli::cancellation::CancellationToken::new();
-    if let Err(error) = cancellation.install_ctrl_c() {
-        return fail("signal_handler_error", &error, false, error_output, 1);
-    }
     if jsonl {
         println!(
             "{}",
             serde_json::json!({"type":"session_started","id":session.id})
         );
     } else {
-        eprintln!("Chat {} — enter /exit to quit", session.id);
+        eprintln!(
+            "Chat {} — enter /help for commands or /exit to quit",
+            session.id
+        );
     }
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut turn_failed = false;
+    let mut interrupted = false;
+    let mut pending_input: Option<String> = None;
+    let mut goal_rounds = 0u64;
+    let mut goal_idle = 0u64;
     loop {
-        if !jsonl {
-            eprint!("You> ");
-            let _ = io::stderr().flush();
-        }
-        let line = match read_chat_line(&mut input, 1024 * 1024) {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                if jsonl {
-                    println!(
-                        "{}",
-                        serde_json::json!({"type":"error","code":"input_too_large","message":error.to_string(),"retryable":false})
-                    );
-                } else {
-                    eprintln!("Error: {error}");
-                }
-                continue;
-            }
-            Err(error) => return fail("input_error", &error.to_string(), false, error_output, 1),
-        };
-        let text = line.trim();
-        if matches!(text, "/exit" | "/quit" | "exit" | "quit") {
+        if caffeine_cli::cancel::requested() {
+            interrupted = true;
             break;
         }
-        if text.is_empty() {
+        let turn_input = if let Some(input) = pending_input.take() {
+            input
+        } else {
+            if !jsonl {
+                eprint!("You> ");
+                let _ = io::stderr().flush();
+            }
+            let line = match read_chat_line(&mut input, 1024 * 1024) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && caffeine_cli::cancel::requested() =>
+                {
+                    interrupted = true;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    if jsonl {
+                        println!(
+                            "{}",
+                            serde_json::json!({"type":"error","code":"input_too_large","message":error.to_string(),"retryable":false})
+                        );
+                    } else {
+                        eprintln!("Error: {error}");
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    return fail("input_error", &error.to_string(), false, error_output, 1);
+                }
+            };
+            let text = line.trim();
+            if matches!(text, "exit" | "quit") {
+                break;
+            }
+            if text.is_empty() {
+                continue;
+            }
+            let mut command_context = ChatCommandContext {
+                session: &mut session,
+                snapshot: &mut snapshot,
+                provider: &mut provider,
+                model: &mut model,
+                cwd: &mut cwd,
+                prompt: &mut prompt,
+            };
+            let command = chat_command(text, &mut command_context, jsonl);
+            match command {
+                ChatCommand::Done => break,
+                ChatCommand::Next => continue,
+                ChatCommand::Respond(input) => input,
+            }
+        };
+        if model.is_empty() {
+            emit_chat_error(
+                jsonl,
+                "provider_error",
+                "No model is set. Run /model to choose one.",
+            );
             continue;
         }
-        cancellation.reset();
-        let result = caffeine_cli::agent::run_turn_with_cancellation(
+        let (_, limit) = caffeine_cli::context::limits(&snapshot);
+        let mut estimate = caffeine_cli::context::estimate_messages(&session.messages)
+            .saturating_add(turn_input.len() as u64 / 4);
+        if !session.messages.is_empty() && estimate >= limit {
+            match caffeine_cli::runtime::Runtime::from_snapshot(snapshot.clone(), &cwd) {
+                Ok(runtime) => match caffeine_cli::context::compact(
+                    &runtime,
+                    &mut session.messages,
+                    "",
+                    &caffeine_cli::paths::install_root(),
+                ) {
+                    Ok(_) => {
+                        if let Err(error) = session.save() {
+                            return fail("chat_save_error", &error, false, error_output, 1);
+                        }
+                        estimate = caffeine_cli::context::estimate_messages(&session.messages)
+                            .saturating_add(turn_input.len() as u64 / 4);
+                    }
+                    Err(error) => {
+                        emit_chat_error(jsonl, error.code, &error.message);
+                        continue;
+                    }
+                },
+                Err(error) => {
+                    emit_chat_error(jsonl, error.code, &error.message);
+                    continue;
+                }
+            }
+        }
+        if estimate >= limit {
+            emit_chat_error(
+                jsonl,
+                "context_limit",
+                &format!(
+                    "The message does not fit the context limit of {limit} tokens. See /context."
+                ),
+            );
+            continue;
+        }
+        let cancel = caffeine_cli::cancel::Token::new();
+        let mut had_tool = false;
+        let result = caffeine_cli::agent::run_turn(
             caffeine_cli::agent::TurnRequest {
                 provider: &provider,
                 model: &model,
                 snapshot: &snapshot,
                 system_prompt: prompt.clone(),
-                input: text,
+                input: &turn_input,
                 messages: &mut session.messages,
                 allow_tools,
+                cancel: &cancel,
             },
-            &cancellation,
-            |event| emit_turn_event(event, jsonl),
+            |event| {
+                if matches!(&event, caffeine_cli::agent::TurnEvent::ToolStart { .. }) {
+                    had_tool = true;
+                }
+                emit_turn_event(event, jsonl);
+            },
         );
+        if let Ok(turn) = &result {
+            session.record_turn(&turn.provider, &turn.model, &turn.usage);
+        }
         if let Err(error) = session.save() {
             return fail("chat_save_error", &error, false, error_output, 1);
         }
         if let Err(error) = result {
-            if error.kind == caffeine_cli::provider::FailureKind::Cancelled {
-                if jsonl {
-                    println!("{}", serde_json::json!({"type":"cancelled"}));
-                } else {
-                    eprintln!("\nTurn cancelled.");
-                }
-                turn_failed = false;
-                continue;
-            }
-            let retryable = error.kind == caffeine_cli::provider::FailureKind::Retryable;
+            let (code, retryable) = provider_error_fields(error.kind);
             if jsonl {
                 println!(
                     "{}",
-                    serde_json::json!({"type":"error","code":if retryable {"provider_retryable"} else {"provider_error"},"message":error.message,"retryable":retryable})
+                    serde_json::json!({"type":"error","code":code,"message":error.message,"retryable":retryable})
                 );
             } else {
                 println!();
                 eprintln!("Error: {}", error.message);
             }
             turn_failed = true;
+            if error.kind == FailureKind::Cancelled {
+                interrupted = true;
+                break;
+            }
             if !retryable {
                 break;
             }
         } else {
             turn_failed = false;
+            if let Some((goal_text, state)) = session.goal()
+                && state == "active"
+            {
+                let goal_limit = snapshot
+                    .settings
+                    .get("goal")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|values| values.get("limit"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(50);
+                if had_tool {
+                    goal_idle = 0;
+                } else {
+                    goal_idle = goal_idle.saturating_add(1);
+                }
+                goal_rounds = goal_rounds.saturating_add(1);
+                if goal_idle >= 2 || goal_rounds >= goal_limit {
+                    session.set_goal(Some((&goal_text, "paused")));
+                    if let Err(error) = session.save() {
+                        return fail("chat_save_error", &error, false, error_output, 1);
+                    }
+                    let reason = if goal_idle >= 2 {
+                        "no progress".to_owned()
+                    } else {
+                        format!("{goal_limit} rounds")
+                    };
+                    if jsonl {
+                        println!(
+                            "{}",
+                            serde_json::json!({"type":"command_output","command":"/goal","output":format!("Goal paused after {reason}. It goes on with /goal resume.")})
+                        );
+                    } else {
+                        eprintln!("Goal paused after {reason}. It goes on with /goal resume.");
+                    }
+                    continue;
+                }
+                pending_input = Some(goal_prompt(&goal_text));
+                continue;
+            }
         }
     }
     if jsonl {
@@ -672,7 +1458,9 @@ fn chat(
             serde_json::json!({"type":"session_ended","id":session.id})
         );
     }
-    if turn_failed {
+    if interrupted {
+        ExitCode::from(130)
+    } else if turn_failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -681,15 +1469,14 @@ fn chat(
 
 fn chat_management(args: &[String]) -> Option<ExitCode> {
     let action = args.first().map(String::as_str)?;
-    if !["list", "clear", "export"].contains(&action) {
+    if !["list", "clear", "export", "title"].contains(&action) {
         return None;
     }
-    let paths = match caffeine_cli::paths::Paths::from_environment(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
-    ) {
-        Ok(paths) => paths,
-        Err(error) => return Some(fail("config_error", &error, false, ErrorOutput::Human, 1)),
-    };
+    let paths =
+        match caffeine_cli::paths::Paths::from_environment(caffeine_cli::paths::install_root()) {
+            Ok(paths) => paths,
+            Err(error) => return Some(fail("config_error", &error, false, ErrorOutput::Human, 1)),
+        };
     match action {
         "list" => {
             let json = args.get(1).is_some_and(|arg| arg == "--json");
@@ -719,10 +1506,22 @@ fn chat_management(args: &[String]) -> Option<ExitCode> {
                 }
             };
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({"chats":chats.iter().map(|chat| serde_json::json!({"id":chat.id,"created_at":chat.created_at})).collect::<Vec<_>>()})
-                );
+                let entries = chats
+                    .iter()
+                    .map(|chat| {
+                        serde_json::json!({
+                            "id": chat.id,
+                            "created_at": chat.created_at,
+                            "updated_at": chat.updated_at,
+                            "provider": chat.provider,
+                            "model": chat.model,
+                            "title": chat.title,
+                            "turns": chat.turns,
+                            "usage": chat.usage
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                println!("{}", serde_json::json!({"chats":entries}));
             } else if chats.is_empty() {
                 println!("No chats.");
             } else {
@@ -755,6 +1554,46 @@ fn chat_management(args: &[String]) -> Option<ExitCode> {
                     1,
                 )),
             }
+        }
+        "title" => {
+            if args.len() < 2 {
+                return Some(fail(
+                    "invalid_arguments",
+                    "usage: caffeine chat title <id> [<text...>]",
+                    false,
+                    ErrorOutput::Human,
+                    2,
+                ));
+            }
+            let mut chat = match caffeine_cli::chat_store::Chat::open(&paths.state_home, &args[1]) {
+                Ok(chat) => chat,
+                Err(error) => {
+                    return Some(fail(
+                        "chat_open_error",
+                        &error,
+                        false,
+                        ErrorOutput::Human,
+                        1,
+                    ));
+                }
+            };
+            if args.len() == 2 {
+                println!("{}", chat.title().unwrap_or("This chat has no title"));
+            } else {
+                let title = args[2..].join(" ");
+                chat.set_title(Some(&title));
+                if let Err(error) = chat.save() {
+                    return Some(fail(
+                        "chat_save_error",
+                        &error,
+                        false,
+                        ErrorOutput::Human,
+                        1,
+                    ));
+                }
+                println!("Chat named {title}");
+            }
+            Some(ExitCode::SUCCESS)
         }
         "export" => {
             let jsonl = args.get(2).is_some_and(|arg| arg == "--jsonl");
@@ -813,9 +1652,7 @@ fn load_snapshot(
 
 fn load_base_snapshot() -> Result<caffeine_cli::config::Snapshot, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let paths = caffeine_cli::paths::Paths::from_environment(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
-    )?;
+    let paths = caffeine_cli::paths::Paths::from_environment(caffeine_cli::paths::install_root())?;
     let roots = paths.roots(&cwd, &paths.trust_answers(), false)?;
     let mut snapshot = caffeine_cli::config::load(&roots)?;
     snapshot.environment.extend(
@@ -928,11 +1765,8 @@ fn ask(snapshot: &caffeine_cli::config::Snapshot, args: &[String]) -> ExitCode {
     }
     let mut stdout = io::stdout().lock();
     let mut messages = Vec::new();
-    let cancellation = caffeine_cli::cancellation::CancellationToken::new();
-    if let Err(error) = cancellation.install_ctrl_c() {
-        return fail("signal_handler_error", &error, false, error_output, 1);
-    }
-    let result = caffeine_cli::agent::run_turn_with_cancellation(
+    let cancel = caffeine_cli::cancel::Token::new();
+    let result = caffeine_cli::agent::run_turn(
         caffeine_cli::agent::TurnRequest {
             provider: &provider,
             model: &model,
@@ -941,8 +1775,8 @@ fn ask(snapshot: &caffeine_cli::config::Snapshot, args: &[String]) -> ExitCode {
             input: &input,
             messages: &mut messages,
             allow_tools,
+            cancel: &cancel,
         },
-        &cancellation,
         |event| {
             let completed = matches!(&event, caffeine_cli::agent::TurnEvent::Completed { .. });
             let rendered = match event {
@@ -989,6 +1823,10 @@ fn ask(snapshot: &caffeine_cli::config::Snapshot, args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    caffeine_cli::cancel::reset();
+    if let Err(error) = caffeine_cli::cancel::install_signal_handlers() {
+        return fail("runtime_error", &error, false, ErrorOutput::Human, 1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 1 && args[0] == "--version" {
         println!("caffeine {}", env!("CARGO_PKG_VERSION"));
@@ -1020,7 +1858,7 @@ fn main() -> ExitCode {
     if launch
         .command
         .first()
-        .is_some_and(|command| command == "help")
+        .is_some_and(|command| matches!(command.as_str(), "help" | "?"))
     {
         let json = match launch.command.as_slice() {
             [_, option] if option == "--json" => true,
@@ -1070,6 +1908,14 @@ fn main() -> ExitCode {
         }
     }
 
+    if launch
+        .command
+        .first()
+        .is_some_and(|command| matches!(command.as_str(), "exit" | "quit"))
+    {
+        return ExitCode::SUCCESS;
+    }
+
     if launch.command.first().map(String::as_str) == Some("config") {
         if launch.isolated || launch.config.is_some() {
             return fail(
@@ -1081,6 +1927,60 @@ fn main() -> ExitCode {
             );
         }
         return config_command(&launch.command).unwrap_or(ExitCode::FAILURE);
+    }
+
+    if launch.command.first().map(String::as_str) == Some("cwd") {
+        if launch.command.len() > 2 {
+            return fail(
+                "invalid_arguments",
+                "usage: caffeine cwd [path]",
+                false,
+                ErrorOutput::Human,
+                2,
+            );
+        }
+        if let Some(path) = launch.command.get(1)
+            && let Err(error) = std::env::set_current_dir(expand_path(path))
+        {
+            return fail(
+                "cwd_error",
+                &error.to_string(),
+                false,
+                ErrorOutput::Human,
+                1,
+            );
+        }
+        match std::env::current_dir() {
+            Ok(cwd) if launch.command.len() == 1 => println!("{}", cwd.display()),
+            Ok(cwd) => println!("Working directory changed to {}", cwd.display()),
+            Err(error) => {
+                return fail(
+                    "cwd_error",
+                    &error.to_string(),
+                    false,
+                    ErrorOutput::Human,
+                    1,
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if launch
+        .command
+        .first()
+        .is_some_and(|command| matches!(command.as_str(), "params" | "reasoning"))
+    {
+        if launch.isolated || launch.config.is_some() {
+            return fail(
+                "unsupported_launch_option",
+                "params/reasoning writes the trusted personal config and does not accept launch overrides",
+                false,
+                ErrorOutput::Human,
+                2,
+            );
+        }
+        return params_command(&launch.command).unwrap_or(ExitCode::FAILURE);
     }
 
     if launch
@@ -1098,6 +1998,112 @@ fn main() -> ExitCode {
             );
         }
         return selection_command(&launch.command).unwrap_or(ExitCode::FAILURE);
+    }
+
+    if launch.command.first().map(String::as_str) == Some("goal") {
+        return fail(
+            "command_error",
+            "Goal controls are available in interactive chat (/goal ...); native CLI has no external session routing.",
+            false,
+            ErrorOutput::Human,
+            1,
+        );
+    }
+
+    if launch.command.first().is_some_and(|command| {
+        matches!(
+            command.as_str(),
+            "trust" | "init" | "cleanup" | "tips" | "sessions" | "info" | "plugins"
+        )
+    }) {
+        if launch.config.is_some() || launch.isolated {
+            return fail(
+                "unsupported_launch_option",
+                "this command does not accept launch overrides",
+                false,
+                ErrorOutput::Human,
+                2,
+            );
+        }
+        return ops_command(&launch.command).unwrap_or(ExitCode::FAILURE);
+    }
+
+    if launch
+        .command
+        .first()
+        .is_some_and(|command| matches!(command.as_str(), "context" | "compact"))
+    {
+        if launch.config.is_some() || launch.isolated {
+            return fail(
+                "unsupported_launch_option",
+                "this command does not accept launch overrides",
+                false,
+                ErrorOutput::Human,
+                2,
+            );
+        }
+        return context_command(&launch.command).unwrap_or(ExitCode::FAILURE);
+    }
+
+    if launch.command.first().map(String::as_str) == Some("acp") {
+        if launch.command.len() != 1 || launch.config.is_some() || launch.isolated {
+            return fail(
+                "invalid_arguments",
+                "usage: caffeine acp",
+                false,
+                ErrorOutput::Human,
+                2,
+            );
+        }
+        return caffeine_cli::acp::run();
+    }
+
+    if launch.command.first().map(String::as_str) == Some("serve") {
+        if launch.config.is_some() || launch.isolated {
+            return fail(
+                "unsupported_launch_option",
+                "serve does not accept launch overrides",
+                false,
+                ErrorOutput::Human,
+                2,
+            );
+        }
+        let mut port = 0u16;
+        let mut allow_tools = false;
+        let mut index = 1;
+        while index < launch.command.len() {
+            match launch.command[index].as_str() {
+                "--allow-tools" if !allow_tools => {
+                    allow_tools = true;
+                    index += 1;
+                }
+                "--port" if port == 0 && index + 1 < launch.command.len() => {
+                    port = match launch.command[index + 1].parse() {
+                        Ok(port) => port,
+                        Err(_) => {
+                            return fail(
+                                "invalid_arguments",
+                                "usage: caffeine serve [--port <port>] [--allow-tools]",
+                                false,
+                                ErrorOutput::Human,
+                                2,
+                            );
+                        }
+                    };
+                    index += 2;
+                }
+                _ => {
+                    return fail(
+                        "invalid_arguments",
+                        "usage: caffeine serve [--port <port>] [--allow-tools]",
+                        false,
+                        ErrorOutput::Human,
+                        2,
+                    );
+                }
+            }
+        }
+        return caffeine_cli::api::run(port, allow_tools);
     }
 
     if launch.command.first().map(String::as_str) == Some("mcp") {
@@ -1242,13 +2248,7 @@ fn main() -> ExitCode {
             Some("new") => &chat_args[1..],
             Some("resume") if chat_args.len() > 1 => &chat_args[1..],
             Some("resume") => {
-                return fail(
-                    "invalid_arguments",
-                    "usage: caffeine chat resume <id> [--tools] [--jsonl]",
-                    false,
-                    error_output,
-                    2,
-                );
+                return chat_management(&["list".to_owned()]).unwrap_or(ExitCode::FAILURE);
             }
             _ => chat_args,
         };

@@ -1,4 +1,3 @@
-use crate::cancellation::CancellationToken;
 use crate::config::Snapshot;
 use crate::paths::Paths;
 use crate::provider::{FailureKind, Provider, ProviderError};
@@ -52,20 +51,10 @@ pub struct TurnRequest<'a> {
     pub input: &'a str,
     pub messages: &'a mut Vec<Value>,
     pub allow_tools: bool,
+    pub cancel: &'a crate::cancel::Token,
 }
 
-pub fn run_turn<F>(request: TurnRequest<'_>, emit: F) -> Result<TurnResult, ProviderError>
-where
-    F: FnMut(TurnEvent),
-{
-    run_turn_with_cancellation(request, &CancellationToken::new(), emit)
-}
-
-pub fn run_turn_with_cancellation<F>(
-    request: TurnRequest<'_>,
-    cancellation: &CancellationToken,
-    mut emit: F,
-) -> Result<TurnResult, ProviderError>
+pub fn run_turn<F>(request: TurnRequest<'_>, mut emit: F) -> Result<TurnResult, ProviderError>
 where
     F: FnMut(TurnEvent),
 {
@@ -77,6 +66,7 @@ where
         input,
         messages,
         allow_tools,
+        cancel,
     } = request;
     if input.len() > INPUT_LIMIT {
         return Err(ProviderError {
@@ -97,109 +87,188 @@ where
         crate::config::merge(&mut selected_provider.body, model_body);
         strip_unset(&mut selected_provider.body);
     }
-    if messages.is_empty() {
-        messages.push(json!({"role":"system","content":system_prompt}));
+    let mut working = messages.clone();
+    if working.is_empty() {
+        working.push(json!({"role":"system","content":system_prompt}));
     }
-    messages.push(json!({"role":"user","content":input}));
+    if !input.is_empty() {
+        working.push(json!({"role":"user","content":input}));
+    }
     let tools = if allow_tools {
         terminal_schema()
     } else {
         Vec::new()
     };
-    let mut usage = Value::Object(serde_json::Map::new());
-    let mut tool_calls_run = 0;
-    let mut completed = false;
-    for round in 0..=TOOL_ROUND_LIMIT {
-        if cancellation.is_cancelled() {
-            return Err(crate::provider::cancelled_error());
-        }
-        let reply = selected_provider.chat_completions_cancellable(
-            model,
-            messages,
-            &tools,
-            &snapshot.environment,
-            cancellation,
-            |text| emit(TurnEvent::TextDelta(text.to_owned())),
-            || {},
-        )?;
-        merge_usage(&mut usage, &reply.usage);
-        messages.push(reply.message.clone());
-        let calls = reply.message.get("tool_calls").and_then(Value::as_array);
-        let Some(calls) = calls.filter(|calls| !calls.is_empty()) else {
-            completed = true;
-            break;
-        };
-        if !allow_tools {
-            return Err(ProviderError {
-                kind: FailureKind::Permanent,
-                message: "provider requested tools; restart this command with `--tools` to authorize local shell execution".to_owned(),
-            });
-        }
-        if round == TOOL_ROUND_LIMIT || tool_calls_run + calls.len() > TOOL_CALL_LIMIT {
-            return Err(ProviderError {
-                kind: FailureKind::Permanent,
-                message: "tool execution limit reached for this turn".to_owned(),
-            });
-        }
-        for call in calls {
-            tool_calls_run += 1;
-            let id = call
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let function = call.get("function").and_then(Value::as_object);
-            let name = function
-                .and_then(|value| value.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            emit(TurnEvent::ToolStart {
-                id: id.clone(),
-                name: name.clone(),
-            });
-            let result = match invoke_tool_cancellable(
-                &name,
-                function.and_then(|value| value.get("arguments")),
-                cancellation,
-            ) {
-                Ok(result) => result,
-                Err(error) if error.kind == FailureKind::Cancelled => {
-                    messages.pop();
-                    emit(TurnEvent::ToolResult {
-                        id,
-                        name,
-                        result: "[cancelled; process tree terminated]".to_owned(),
-                    });
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
+    let outcome = (|| -> Result<TurnResult, ProviderError> {
+        let mut usage = Value::Object(serde_json::Map::new());
+        let mut tool_calls_run = 0;
+        let mut completed = false;
+        for round in 0..=TOOL_ROUND_LIMIT {
+            if cancel.requested() {
+                return Err(cancelled_error());
+            }
+            let reply = provider_reply(
+                &selected_provider,
+                model,
+                &working,
+                &tools,
+                &snapshot.environment,
+                &mut emit,
+                cancel,
+            )?;
+            merge_usage(&mut usage, &reply.usage);
+            working.push(reply.message.clone());
+            let calls = reply.message.get("tool_calls").and_then(Value::as_array);
+            let Some(calls) = calls.filter(|calls| !calls.is_empty()) else {
+                completed = true;
+                break;
             };
-            emit(TurnEvent::ToolResult {
-                id: id.clone(),
-                name,
-                result: result.clone(),
-            });
-            messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+            if !allow_tools {
+                append_tool_results(
+                    &mut working,
+                    calls,
+                    0,
+                    "Error: local tool execution was denied; restart this command with `--tools` to authorize local shell execution",
+                );
+                return Err(ProviderError {
+                    kind: FailureKind::Permanent,
+                    message: "provider requested tools; restart this command with `--tools` to authorize local shell execution".to_owned(),
+                });
+            }
+            if round == TOOL_ROUND_LIMIT || tool_calls_run + calls.len() > TOOL_CALL_LIMIT {
+                append_tool_results(
+                    &mut working,
+                    calls,
+                    0,
+                    "Error: tool execution limit reached for this turn",
+                );
+                return Err(ProviderError {
+                    kind: FailureKind::Permanent,
+                    message: "tool execution limit reached for this turn".to_owned(),
+                });
+            }
+            for (index, call) in calls.iter().enumerate() {
+                if cancel.requested() {
+                    append_tool_results(
+                        &mut working,
+                        calls,
+                        index,
+                        "Error: turn was interrupted before this tool ran",
+                    );
+                    return Err(cancelled_error());
+                }
+                tool_calls_run += 1;
+                let id = call_id(call, index);
+                let function = call.get("function").and_then(Value::as_object);
+                let name = function
+                    .and_then(|value| value.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                emit(TurnEvent::ToolStart {
+                    id: id.clone(),
+                    name: name.clone(),
+                });
+                let result = invoke_tool(
+                    &name,
+                    function.and_then(|value| value.get("arguments")),
+                    cancel,
+                );
+                emit(TurnEvent::ToolResult {
+                    id: id.clone(),
+                    name,
+                    result: result.clone(),
+                });
+                working.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+                if cancel.requested() {
+                    append_tool_results(
+                        &mut working,
+                        calls,
+                        index + 1,
+                        "Error: turn was interrupted before this tool ran",
+                    );
+                    return Err(cancelled_error());
+                }
+            }
         }
+        if !completed {
+            return Err(ProviderError {
+                kind: FailureKind::Permanent,
+                message: "agent turn limit reached".to_owned(),
+            });
+        }
+        Ok(TurnResult {
+            provider: provider.name.clone(),
+            model: model.to_owned(),
+            usage,
+        })
+    })();
+    // Always commit one consistent history, including matching results for failed tool calls.
+    *messages = working;
+    match outcome {
+        Ok(result) => {
+            emit(TurnEvent::Completed {
+                provider: result.provider.clone(),
+                model: result.model.clone(),
+                usage: result.usage.clone(),
+            });
+            Ok(result)
+        }
+        Err(error) => Err(error),
     }
-    if !completed {
-        return Err(ProviderError {
-            kind: FailureKind::Permanent,
-            message: "agent turn limit reached".to_owned(),
-        });
+}
+
+fn cancelled_error() -> ProviderError {
+    ProviderError {
+        kind: FailureKind::Cancelled,
+        message: "cancelled".to_owned(),
     }
-    let result = TurnResult {
-        provider: provider.name.clone(),
-        model: model.to_owned(),
-        usage,
-    };
-    emit(TurnEvent::Completed {
-        provider: result.provider.clone(),
-        model: result.model.clone(),
-        usage: result.usage.clone(),
-    });
-    Ok(result)
+}
+
+fn call_id(call: &Value, index: usize) -> String {
+    call.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("call_{}", index + 1))
+}
+
+fn append_tool_results(messages: &mut Vec<Value>, calls: &[Value], start: usize, content: &str) {
+    for (index, call) in calls.iter().enumerate().skip(start) {
+        messages.push(json!({
+            "role":"tool",
+            "tool_call_id":call_id(call, index),
+            "content":content
+        }));
+    }
+}
+
+enum ProviderMessage {
+    Text(String),
+    Done(Result<crate::provider::ProviderReply, ProviderError>),
+}
+
+fn provider_reply<F>(
+    provider: &Provider,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    environment: &std::collections::BTreeMap<String, String>,
+    emit: &mut F,
+    cancel: &crate::cancel::Token,
+) -> Result<crate::provider::ProviderReply, ProviderError>
+where
+    F: FnMut(TurnEvent),
+{
+    provider.chat_completions_cancellable(
+        model,
+        messages,
+        tools,
+        environment,
+        cancel.inner(),
+        |text| emit(TurnEvent::TextDelta(text.to_owned())),
+        || {},
+    )
 }
 
 fn terminal_schema() -> Vec<Value> {
@@ -210,42 +279,24 @@ fn terminal_schema() -> Vec<Value> {
     }})]
 }
 
-#[cfg(test)]
-fn invoke_tool(name: &str, arguments: Option<&Value>) -> String {
-    invoke_tool_cancellable(name, arguments, &CancellationToken::new())
-        .unwrap_or_else(|error| format!("Error: {error}"))
-}
-
-fn invoke_tool_cancellable(
-    name: &str,
-    arguments: Option<&Value>,
-    cancellation: &CancellationToken,
-) -> Result<String, ProviderError> {
+fn invoke_tool(name: &str, arguments: Option<&Value>, cancel: &crate::cancel::Token) -> String {
     if name != "terminal" {
-        return Ok(format!(
-            "Error: unknown tool {name:?}; available tool: terminal"
-        ));
+        return format!("Error: unknown tool {name:?}; available tool: terminal");
     }
     let args: Value = match arguments.and_then(Value::as_str).unwrap_or("{}").parse() {
         Ok(args) => args,
-        Err(_) => return Ok("Error: tool arguments must be a JSON object".to_owned()),
+        Err(_) => return "Error: tool arguments must be a JSON object".to_owned(),
     };
     let Some(command) = args.get("command").and_then(Value::as_str) else {
-        return Ok("Error: terminal requires a string `command`".to_owned());
+        return "Error: terminal requires a string `command`".to_owned();
     };
     if command.len() > 64 * 1024 {
-        return Ok("Error: terminal command exceeded the 64 KiB limit".to_owned());
+        return "Error: terminal command exceeded the 64 KiB limit".to_owned();
     }
-    crate::terminal::run_cancellable(command, cancellation).map_err(|error| {
-        if cancellation.is_cancelled() {
-            crate::provider::cancelled_error()
-        } else {
-            ProviderError {
-                kind: FailureKind::Permanent,
-                message: error,
-            }
-        }
-    })
+    match crate::terminal::run(command, cancel) {
+        Ok(result) => result,
+        Err(error) => format!("Error: {error}"),
+    }
 }
 
 fn merge_usage(total: &mut Value, next: &Value) {
@@ -269,22 +320,26 @@ fn merge_usage(total: &mut Value, next: &Value) {
 #[cfg(test)]
 mod tool_tests {
     use super::invoke_tool;
+    use crate::cancel::Token;
     use serde_json::json;
 
     #[test]
     fn unknown_tools_and_invalid_terminal_arguments_are_rejected() {
-        assert!(invoke_tool("arbitrary", None).contains("unknown tool"));
+        let cancel = Token::new();
+        assert!(invoke_tool("arbitrary", None, &cancel).contains("unknown tool"));
         assert!(
-            invoke_tool("terminal", Some(&json!("not json"))).contains("must be a JSON object")
+            invoke_tool("terminal", Some(&json!("not json")), &cancel)
+                .contains("must be a JSON object")
         );
-        assert!(invoke_tool("terminal", Some(&json!("{}"))).contains("requires a string"));
+        assert!(invoke_tool("terminal", Some(&json!("{}")), &cancel).contains("requires a string"));
     }
 
     #[test]
     fn oversized_terminal_command_is_rejected_before_process_start() {
+        let cancel = Token::new();
         let command = "x".repeat(64 * 1024 + 1);
         let arguments = json!(serde_json::to_string(&json!({"command":command})).unwrap());
-        assert!(invoke_tool("terminal", Some(&arguments)).contains("64 KiB limit"));
+        assert!(invoke_tool("terminal", Some(&arguments), &cancel).contains("64 KiB limit"));
     }
 }
 
@@ -300,7 +355,7 @@ fn strip_unset(object: &mut serde_json::Map<String, Value>) {
 }
 
 pub fn system_prompt(snapshot: &Snapshot, cwd: &Path) -> Result<String, String> {
-    let paths = Paths::from_environment(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("a0lite"))?;
+    let paths = Paths::from_environment(crate::paths::install_root())?;
     let trust = paths.trust_answers();
     let roots = paths.roots(cwd, &trust, false)?;
     let skill_roots = paths.roots(cwd, &trust, true)?;
@@ -517,7 +572,10 @@ fn civil_date(days: i64) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir(PathBuf);
 
@@ -527,8 +585,11 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let path =
-                std::env::temp_dir().join(format!("caffeine-agent-{}-{stamp}", std::process::id()));
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "caffeine-agent-{}-{stamp}-{sequence}",
+                std::process::id()
+            ));
             fs::create_dir_all(&path)?;
             Ok(Self(path))
         }

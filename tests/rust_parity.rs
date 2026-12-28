@@ -83,7 +83,7 @@ fn help_json_lists_only_supported_commands_and_states_limits()
     assert_eq!(document["name"], "caffeine");
     assert_eq!(document["status"], "ready");
     let commands = document["commands"].as_array().unwrap();
-    assert_eq!(commands.len(), 10);
+    assert_eq!(commands.len(), 24);
     assert!(
         commands
             .iter()
@@ -111,6 +111,13 @@ fn help_json_lists_only_supported_commands_and_states_limits()
         serde_json::json!(["new"])
     );
     assert!(commands.iter().any(|command| command["name"] == "mcp"));
+    assert_eq!(
+        commands
+            .iter()
+            .find(|command| command["name"] == "reasoning")
+            .unwrap()["aliases"],
+        serde_json::json!(["thinking", "effort"])
+    );
     assert!(
         document["launch_options"]
             .as_array()
@@ -696,7 +703,7 @@ fn chat_jsonl_persists_turns_and_resume_sends_history() -> Result<(), Box<dyn st
             let (mut stream, _) = listener.accept()?;
             requests.push(read_request(&mut stream)?);
             let response = format!(
-                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: [DONE]\n\n"
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}}}}],\"usage\":{{\"total_tokens\":2}}}}\n\ndata: [DONE]\n\n"
             );
             write!(
                 stream,
@@ -798,6 +805,23 @@ fn chat_jsonl_persists_turns_and_resume_sends_history() -> Result<(), Box<dyn st
     assert!(listed.status.success());
     let listed: serde_json::Value = serde_json::from_slice(&listed.stdout)?;
     assert_eq!(listed["chats"][0]["id"], id);
+    assert_eq!(listed["chats"][0]["provider"], "fixture");
+    assert_eq!(listed["chats"][0]["model"], "test-model");
+    assert_eq!(listed["chats"][0]["turns"], 2);
+    assert_eq!(listed["chats"][0]["usage"]["total_tokens"], 4);
+    assert!(listed["chats"][0]["updated_at"].as_u64().is_some());
+    assert!(listed["chats"][0]["created_at"].as_u64().is_some());
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        state_home.join("chats").join(&id).join("meta.json"),
+    )?)?;
+    assert_eq!(metadata["provider"], "fixture");
+    assert_eq!(metadata["model"], "test-model");
+    assert_eq!(metadata["turns"], 2);
+    assert_eq!(metadata["usage"]["total_tokens"], 4);
+    assert_eq!(
+        metadata["cwd"],
+        home.0.as_os_str().to_string_lossy().as_ref()
+    );
     let exported = Command::new(env!("CARGO_BIN_EXE_caffeine"))
         .args(["chat", "export", &id, "--jsonl"])
         .env("HOME", &home.0)
@@ -812,6 +836,180 @@ fn chat_jsonl_persists_turns_and_resume_sends_history() -> Result<(), Box<dyn st
         .output()?;
     assert!(cleared.status.success());
     assert!(caffeine_cli::chat_store::list_chats(&state_home)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn interactive_chat_commands_update_metadata_and_settings() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-chat-commands-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state_home = home.0.join("native-state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    std::fs::create_dir_all(home.0.join("work"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture",
+            "model":"model-1",
+            "providers":{"fixture":{
+                "url":endpoint,
+                "key":"fixture-token",
+                "models":{"model-1":{"body":{}},"model-2":{"body":{}}}
+            }}
+        }))?,
+    )?;
+    let server = std::thread::spawn(move || -> std::io::Result<Vec<serde_json::Value>> {
+        let mut requests = Vec::new();
+        for answer in ["first answer", "second answer"] {
+            let (mut stream, _) = listener.accept()?;
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 2048];
+            let body_start;
+            loop {
+                let count = stream.read(&mut chunk)?;
+                if count == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "request ended early",
+                    ));
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    body_start = index + 4;
+                    break;
+                }
+            }
+            let headers = String::from_utf8_lossy(&bytes[..body_start]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or(0);
+            while bytes.len() < body_start + length {
+                let count = stream.read(&mut chunk)?;
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let request: serde_json::Value =
+                serde_json::from_slice(&bytes[body_start..body_start + length])?;
+            requests.push(request);
+            let response = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: [DONE]\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )?;
+        }
+        Ok(requests)
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .args(["chat", "--jsonl"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let stdin = child.stdin.as_mut().expect("child stdin is piped");
+        write!(
+            stdin,
+            "/model model-2\n/params temperature=0.7\n/reasoning high\n/title My chat\n/cwd work\n/help\nfirst\n/continue\n/provider fixture\nexit\n"
+        )?;
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let events = String::from_utf8(output.stdout)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let commands: Vec<&str> = events
+        .iter()
+        .filter(|event| event["type"] == "command_output")
+        .filter_map(|event| event["command"].as_str())
+        .collect();
+    for expected in [
+        "/model",
+        "/params",
+        "/reasoning",
+        "/title",
+        "/cwd",
+        "/help",
+        "/provider",
+    ] {
+        assert!(
+            commands.contains(&expected),
+            "missing {expected}: {events:?}"
+        );
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "text_delta" && event["text"] == "first answer")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "text_delta" && event["text"] == "second answer")
+    );
+    assert_eq!(events.last().unwrap()["type"], "session_ended");
+    let id = events[0]["id"].as_str().expect("session id");
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        state_home.join("chats").join(id).join("meta.json"),
+    )?)?;
+    assert_eq!(metadata["title"], "My chat");
+    assert_eq!(metadata["provider"], "fixture");
+    assert_eq!(metadata["model"], "model-2");
+    assert_eq!(metadata["turns"], 2);
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(global.join("config.json"))?)?;
+    assert_eq!(stored["model"], "model-2");
+    assert_eq!(
+        stored["providers"]["fixture"]["models"]["model-2"]["body"]["temperature"],
+        0.7
+    );
+    assert_eq!(
+        stored["providers"]["fixture"]["models"]["model-2"]["body"]["reasoning_effort"],
+        "high"
+    );
+    let requests = server.join().map_err(|_| "chat fixture panicked")??;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["model"], "model-2");
+    assert_eq!(requests[0]["temperature"], 0.7);
+    assert_eq!(requests[0]["reasoning_effort"], "high");
+    let messages = requests[1]["messages"].as_array().expect("messages");
+    assert_eq!(messages.last().unwrap()["role"], "assistant");
+    assert_eq!(messages.last().unwrap()["content"], "first answer");
     Ok(())
 }
 
@@ -835,6 +1033,39 @@ fn unsupported_commands_fail_with_a_stable_error_code() -> Result<(), Box<dyn st
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("Error[unsupported_command]"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("caffeine help --json"));
+    Ok(())
+}
+
+#[test]
+fn help_alias_and_exit_aliases_match_native_behavior() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-aliases-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&home.0)?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", home.0.join("state"))
+            .output()
+    };
+    let help = run(&["help"])?;
+    let alias = run(&["?"])?;
+    assert!(help.status.success());
+    assert_eq!(help.stdout, alias.stdout);
+    assert_eq!(help.stderr, alias.stderr);
+    for alias in ["exit", "quit"] {
+        let output = run(&[alias])?;
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+    }
     Ok(())
 }
 
@@ -863,6 +1094,11 @@ fn status_json_reports_supported_and_unavailable_capabilities()
     assert_eq!(value["capabilities"]["chat_history"], true);
     assert_eq!(value["capabilities"]["config_write"], true);
     assert_eq!(value["capabilities"]["mcp"], true);
+    assert_eq!(value["capabilities"]["mcp_cancellation"], true);
+    assert_eq!(value["capabilities"]["api"], true);
+    assert_eq!(value["capabilities"]["api_auth"], true);
+    assert_eq!(value["capabilities"]["acp"], true);
+    assert_eq!(value["capabilities"]["acp_cancellation"], true);
     assert_eq!(value["capabilities"]["tool_execution"], true);
     assert_eq!(
         value["capabilities"]["tool_execution_requires_explicit_cli_grant"],
@@ -1087,6 +1323,313 @@ fn mcp_modern_protocol_discovers_and_serves_tools_without_a_handshake()
         responses[1]["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
         "caffeine"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_notification_cancels_an_inflight_ask_without_a_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-mcp-cancel-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state_home = home.0.join("state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture", "model":"test-model", "providers":{"fixture":{"url":endpoint,"key":"fixture-token"}}
+        }))?,
+    )?;
+    let (connected_tx, connected_rx) = mpsc::channel();
+    let _server = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut request = Vec::new();
+        let mut chunk = [0; 2048];
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                    && request.len() >= index + 4 + length
+                {
+                    break;
+                }
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )?;
+        stream.flush()?;
+        let _ = connected_tx.send(());
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(())
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .arg("mcp")
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state_home)
+        .current_dir(&home.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let stdin = child.stdin.as_mut().expect("child stdin is piped");
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-11-25\"}}}}"
+        )?;
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}"
+        )?;
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"caffeine_ask\",\"arguments\":{{\"prompt\":\"wait for the fixture\"}}}}}}"
+        )?;
+        connected_rx.recv_timeout(Duration::from_secs(2))?;
+        let started = Instant::now();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":2,\"reason\":\"client cancelled\"}}}}"
+        )?;
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}}"
+        )?;
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                return Err("cancelled MCP request did not stop promptly".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut stdout)?;
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)?;
+    assert!(stderr.is_empty(), "{stderr}");
+    let responses = stdout
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(responses.len(), 2, "{stdout}");
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[1]["id"], 3);
+    assert!(responses.iter().all(|response| response["id"] != 2));
+    Ok(())
+}
+
+#[test]
+fn params_and_reasoning_commands_persist_effective_request_settings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-params-command-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&home.0)?;
+    let state = home.0.join("native-state");
+    let config = state.join("config/.a0lite/config.json");
+    std::fs::create_dir_all(config.parent().unwrap())?;
+    std::fs::write(
+        &config,
+        serde_json::to_vec(&serde_json::json!({
+            "provider": "fixture",
+            "model": "model-1",
+            "providers": {"fixture": {
+                "url": "http://127.0.0.1:1/v1",
+                "body": {"temperature": 0.1, "keep": true},
+                "models": {"model-1": {"body": {"top_p": 0.9}}}
+            }}
+        }))?,
+    )?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", &state)
+            .env_remove("A0LITE_HOME")
+            .output()
+    };
+
+    let initial = run(&["params"])?;
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&initial.stdout)?;
+    assert_eq!(body["temperature"], 0.1);
+    assert_eq!(body["top_p"], 0.9);
+    assert_eq!(body["keep"], true);
+
+    let set = run(&[
+        "params",
+        "temperature=0.7",
+        "system=You are helpful",
+        "providers/fixture/body/extra=1",
+    ])?;
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&set.stdout)?;
+    assert_eq!(body["temperature"], 0.7);
+    assert_eq!(body["system"], "You are helpful");
+    assert_eq!(body["extra"], 1);
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    assert_eq!(
+        stored["providers"]["fixture"]["models"]["model-1"]["body"]["temperature"],
+        0.7
+    );
+    assert_eq!(
+        stored["providers"]["fixture"]["models"]["model-1"]["body"]["system"],
+        "You are helpful"
+    );
+    assert_eq!(stored["providers"]["fixture"]["body"]["extra"], 1);
+
+    let cleared = run(&["params", "temperature="])?;
+    assert!(cleared.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&cleared.stdout)?;
+    assert!(body.get("temperature").is_none());
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    assert!(stored["providers"]["fixture"]["models"]["model-1"]["body"]["temperature"].is_null());
+
+    let invalid = run(&["params", "not-a-pair"])?;
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Error[invalid_arguments]"));
+
+    assert_eq!(String::from_utf8(run(&["reasoning"])?.stdout)?, "default\n");
+    let set = run(&["reasoning", "high"])?;
+    assert!(set.status.success());
+    assert_eq!(
+        String::from_utf8(set.stdout)?,
+        "Reasoning changed to high\n"
+    );
+    assert_eq!(String::from_utf8(run(&["thinking"])?.stdout)?, "high\n");
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    assert_eq!(
+        stored["providers"]["fixture"]["models"]["model-1"]["body"]["reasoning_effort"],
+        "high"
+    );
+    assert!(run(&["reasoning", "default"])?.status.success());
+    assert_eq!(String::from_utf8(run(&["effort"])?.stdout)?, "default\n");
+    Ok(())
+}
+
+#[test]
+fn cwd_and_chat_title_commands_update_state() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-cwd-title-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(home.0.join("work"))?;
+    let state = home.0.join("native-state");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", &state)
+            .env_remove("A0LITE_HOME")
+            .output()
+    };
+    let shown = run(&["cwd"])?;
+    assert!(shown.status.success());
+    assert_eq!(
+        String::from_utf8(shown.stdout)?.trim(),
+        std::fs::canonicalize(&home.0)?.display().to_string()
+    );
+    let changed = run(&["cwd", "work"])?;
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(changed.stdout)?.trim(),
+        format!(
+            "Working directory changed to {}",
+            std::fs::canonicalize(home.0.join("work"))?.display()
+        )
+    );
+    let chat = caffeine_cli::chat_store::Chat::create(&state, &home.0)?;
+    let id = chat.id.clone();
+    drop(chat);
+    let empty = run(&["chat", "title", &id])?;
+    assert!(empty.status.success());
+    assert_eq!(String::from_utf8(empty.stdout)?, "This chat has no title\n");
+    let named = run(&["chat", "title", &id, "My", "chat"])?;
+    assert!(
+        named.status.success(),
+        "{}",
+        String::from_utf8_lossy(&named.stderr)
+    );
+    assert_eq!(String::from_utf8(named.stdout)?, "Chat named My chat\n");
+    let shown = run(&["chat", "title", &id])?;
+    assert_eq!(String::from_utf8(shown.stdout)?, "My chat\n");
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        state.join("chats").join(&id).join("meta.json"),
+    )?)?;
+    assert_eq!(metadata["title"], "My chat");
+    let listed: serde_json::Value =
+        serde_json::from_slice(&run(&["chat", "list", "--json"])?.stdout)?;
+    assert_eq!(listed["chats"][0]["title"], "My chat");
     Ok(())
 }
 
@@ -1474,5 +2017,1100 @@ fn config_roots_match_python_precedence_and_project_trust() -> Result<(), Box<dy
         serde_json::to_value(native_config.environment)?,
         reference_result["env"]
     );
+    Ok(())
+}
+
+#[test]
+fn relocated_binary_uses_executable_relative_resources() -> Result<(), Box<dyn std::error::Error>> {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-relocated-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let release = home.0.join("release");
+    let elsewhere = home.0.join("elsewhere");
+    std::fs::create_dir_all(release.join("a0lite"))?;
+    std::fs::create_dir_all(&elsewhere)?;
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_caffeine"));
+    let name = executable.file_name().ok_or("binary has no file name")?;
+    std::fs::copy(executable, release.join(name))?;
+    std::fs::copy(
+        repository.join("a0lite/config.json"),
+        release.join("a0lite/config.json"),
+    )?;
+    let output = Command::new(release.join(name))
+        .args(["config", "get", "/providers/openai/url"])
+        .current_dir(&elsewhere)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", home.0.join("state"))
+        .env_remove("CAFFEINE_INSTALL_ROOT")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(value["found"], true);
+    assert_eq!(value["value"], "https://api.openai.com/v1");
+    Ok(())
+}
+
+#[test]
+fn failed_tool_turn_saves_matching_results_and_resumes() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    fn read_request(stream: &mut std::net::TcpStream) -> std::io::Result<serde_json::Value> {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 2048];
+        let body_start;
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "request ended early",
+                ));
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                body_start = index + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&bytes[..body_start]).to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        while bytes.len() < body_start + length {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        serde_json::from_slice(&bytes[body_start..body_start + length])
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-failed-turn-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state_home = home.0.join("state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture", "model":"test-model", "providers":{"fixture":{"url":endpoint,"key":"fixture-token"}}
+        }))?,
+    )?;
+    let server = std::thread::spawn(move || -> std::io::Result<Vec<serde_json::Value>> {
+        let mut requests = Vec::new();
+        for tool_call in [true, false] {
+            let (mut stream, _) = listener.accept()?;
+            requests.push(read_request(&mut stream)?);
+            let response = if tool_call {
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"printf hit\\\"}\"}}]}}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_owned()
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n"
+                    .to_owned()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )?;
+        }
+        Ok(requests)
+    });
+
+    let run_chat = |args: &[&str], input: &[u8]| -> std::io::Result<Output> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", &state_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().expect("piped stdin").write_all(input)?;
+        child.wait_with_output()
+    };
+
+    let first = run_chat(&["chat", "--jsonl"], b"run a tool\n")?;
+    assert_eq!(first.status.code(), Some(1));
+    let first_events = String::from_utf8(first.stdout)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = first_events[0]["id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    let history_path = state_home.join("chats").join(&id).join("messages.jsonl");
+    let history: Vec<serde_json::Value> = std::fs::read_to_string(&history_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    let assistant = history
+        .iter()
+        .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+        .expect("assistant tool call was saved");
+    let call_id = assistant["tool_calls"][0]["id"].as_str().unwrap();
+    assert!(history.iter().any(|message| {
+        message["role"] == "tool"
+            && message["tool_call_id"] == call_id
+            && message["content"].as_str().unwrap().contains("denied")
+    }));
+
+    let resumed = run_chat(&["chat", "--jsonl", &id], b"hello\n/exit\n")?;
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let requests = server.join().expect("fixture server panicked")?;
+    assert_eq!(requests.len(), 2);
+    let saved: Vec<serde_json::Value> = std::fs::read_to_string(&history_path)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(
+        saved
+            .iter()
+            .any(|message| message["content"] == "recovered")
+    );
+    assert!(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_interrupts_a_stalled_provider_request() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-cancel-provider-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state_home = home.0.join("state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture", "model":"test-model", "providers":{"fixture":{"url":endpoint,"key":"fixture-token"}}
+        }))?,
+    )?;
+    let (connected_tx, connected_rx) = mpsc::channel();
+    let _server = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut request = Vec::new();
+        let mut chunk = [0; 2048];
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..count]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n")
+                    && request.len() >= index + 4 + length
+                {
+                    break;
+                }
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        )?;
+        stream.flush()?;
+        let _ = connected_tx.send(());
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(())
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .args(["ask", "wait for the fixture"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    connected_rx.recv_timeout(Duration::from_secs(2))?;
+    let started = Instant::now();
+    let killed = Command::new("/bin/kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    assert!(killed.success());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return Err("cancelled ask did not stop promptly".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(status.code(), Some(130));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)?;
+    assert!(stderr.contains("Error[cancelled]"), "{stderr}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_stops_a_terminal_tool_and_saves_its_result()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-cancel-tool-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state_home = home.0.join("state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture", "model":"test-model", "providers":{"fixture":{"url":endpoint,"key":"fixture-token"}}
+        }))?,
+    )?;
+    let (sent_tx, sent_rx) = mpsc::channel();
+    let _server = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut request = Vec::new();
+        let mut chunk = [0; 2048];
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..count]);
+            if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..index]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")?
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                if request.len() >= index + 4 + length {
+                    break;
+                }
+            }
+        }
+        let response = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"sleep 30\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        )?;
+        let _ = sent_tx.send(());
+        Ok(())
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .args(["chat", "--tools", "--jsonl"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"run the long command\n")?;
+    let stdout = child.stdout.take().expect("stdout");
+    let (line_tx, line_rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    sent_rx.recv_timeout(Duration::from_secs(2))?;
+    let mut lines = Vec::new();
+    let mut saw_tool_start = false;
+    let start_deadline = Instant::now() + Duration::from_secs(3);
+    while !saw_tool_start {
+        let remaining = start_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            return Err("terminal tool did not start".into());
+        }
+        let line = line_rx.recv_timeout(remaining)?;
+        if line.contains("\"type\":\"tool_start\"") {
+            saw_tool_start = true;
+        }
+        lines.push(line);
+    }
+    let started = Instant::now();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()?
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return Err("cancelled tool turn did not stop promptly".into());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(status.code(), Some(130));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let _ = reader.join();
+    while let Ok(line) = line_rx.try_recv() {
+        lines.push(line);
+    }
+    let events: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line))
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = events[0]["id"].as_str().expect("session id");
+    let history: Vec<serde_json::Value> =
+        std::fs::read_to_string(state_home.join("chats").join(id).join("messages.jsonl"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+    let assistant = history
+        .iter()
+        .find(|message| message["role"] == "assistant" && message.get("tool_calls").is_some())
+        .expect("assistant tool call");
+    let call_id = assistant["tool_calls"][0]["id"].as_str().unwrap();
+    assert!(history.iter().any(|message| {
+        message["role"] == "tool"
+            && message["tool_call_id"] == call_id
+            && message["content"]
+                .as_str()
+                .unwrap()
+                .contains("command interrupted")
+    }));
+    Ok(())
+}
+
+#[test]
+fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-api-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state_home = home.0.join("native-state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture",
+            "model":"model-1",
+            "providers":{"fixture":{"url":endpoint,"key":"fixture-token","models":{"model-1":{"body":{}}}}}
+        }))?,
+    )?;
+    let provider = std::thread::spawn(move || -> std::io::Result<()> {
+        let mut answers = ["api answer", "stateless answer"].into_iter();
+        for answer in answers.by_ref() {
+            let (mut stream, _) = listener.accept()?;
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let body_start;
+            loop {
+                let count = stream.read(&mut chunk)?;
+                if count == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "request ended early",
+                    ));
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    body_start = index + 4;
+                    break;
+                }
+            }
+            let headers = String::from_utf8_lossy(&bytes[..body_start]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or(0);
+            while bytes.len() < body_start + length {
+                let count = stream.read(&mut chunk)?;
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let response = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: [DONE]\n\n"
+            );
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(),
+                response
+            )?;
+        }
+        Ok(())
+    });
+    let token = "test-api-token-0123456789";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .args(["serve", "--port", "0"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state_home)
+        .env("CAFFEINE_API_TOKEN", token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("server stdout is piped");
+    let mut lines = BufReader::new(stdout);
+    let mut startup = String::new();
+    lines.read_line(&mut startup)?;
+    let address = startup
+        .trim()
+        .strip_prefix("Caffeine API: http://")
+        .ok_or_else(|| format!("unexpected startup line: {startup:?}"))?
+        .to_owned();
+
+    let request = |method: &str,
+                   path: &str,
+                   bearer: Option<&str>,
+                   body: Option<&serde_json::Value>|
+     -> Result<(u16, serde_json::Value), Box<dyn std::error::Error>> {
+        let mut stream = TcpStream::connect(&address)?;
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        )?;
+        if let Some(token) = bearer {
+            write!(stream, "Authorization: Bearer {token}\r\n")?;
+        }
+        write!(stream, "\r\n")?;
+        stream.write_all(&body)?;
+        stream.flush()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response)?;
+        let split = response
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .ok_or("malformed HTTP response")?;
+        let head = String::from_utf8_lossy(&response[..split]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or("missing HTTP status")?;
+        let value = if response[split + 4..].is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&response[split + 4..])?
+        };
+        Ok((status, value))
+    };
+
+    let (status, _) = request("GET", "/v1/status", None, None)?;
+    assert_eq!(status, 401);
+    let (status, value) = request("GET", "/v1/status", Some(token), None)?;
+    assert_eq!(status, 200);
+    assert_eq!(value["capabilities"]["api"], true);
+    let (status, created) = request("POST", "/v1/sessions", Some(token), None)?;
+    assert_eq!(status, 200);
+    let session_id = created["session"]["id"]
+        .as_str()
+        .ok_or("missing session id")?
+        .to_owned();
+    let (status, turned) = request(
+        "POST",
+        &format!("/v1/sessions/{session_id}/turns"),
+        Some(token),
+        Some(&serde_json::json!({"text":"hello"})),
+    )?;
+    assert_eq!(status, 200, "{turned}");
+    assert_eq!(turned["text"], "api answer");
+    let (status, stored) = request(
+        "GET",
+        &format!("/v1/sessions/{session_id}"),
+        Some(token),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    assert!(
+        stored["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "assistant")
+    );
+    let (status, listed) = request("GET", "/v1/sessions", Some(token), None)?;
+    assert_eq!(status, 200);
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == session_id)
+    );
+    let (status, stateless) = request(
+        "POST",
+        "/v1/turn",
+        Some(token),
+        Some(&serde_json::json!({"text":"one shot"})),
+    )?;
+    assert_eq!(status, 200, "{stateless}");
+    assert_eq!(stateless["text"], "stateless answer");
+    let (status, denied) = request(
+        "POST",
+        "/v1/turn",
+        Some(token),
+        Some(&serde_json::json!({"text":"x","tools":true})),
+    )?;
+    assert_eq!(status, 403);
+    assert_eq!(denied["error"]["code"], "tool_execution_disabled");
+    let (status, removed) = request(
+        "DELETE",
+        &format!("/v1/sessions/{session_id}"),
+        Some(token),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    assert_eq!(removed["ok"], true);
+
+    child.kill()?;
+    let _ = child.wait();
+    provider.join().expect("provider fixture panicked")?;
+    Ok(())
+}
+
+#[test]
+fn acp_stdio_initializes_resumes_and_streams_a_turn() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-acp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&home.0)?;
+    let state_home = home.0.join("native-state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture",
+            "model":"model-1",
+            "providers":{"fixture":{"url":endpoint,"key":"fixture-token","models":{"model-1":{"body":{}}}}}
+        }))?,
+    )?;
+    let provider = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let body_start;
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "request ended early",
+                ));
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                body_start = index + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&bytes[..body_start]).to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        while bytes.len() < body_start + length {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        let response =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"acp answer\"}}]}\n\ndata: [DONE]\n\n";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        )?;
+        Ok(())
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .arg("acp")
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = BufReader::new(child.stdout.take().expect("acp stdout is piped"));
+    let send =
+        |stdin: &mut std::process::ChildStdin, value: serde_json::Value| -> std::io::Result<()> {
+            writeln!(stdin, "{value}")?;
+            stdin.flush()
+        };
+    let read = |reader: &mut BufReader<std::process::ChildStdout>| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        if line.is_empty() {
+            return Err("ACP closed stdout early".into());
+        }
+        Ok(serde_json::from_str(&line)?)
+    };
+    let stdin = child.stdin.as_mut().expect("acp stdin is piped");
+    send(
+        stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    )?;
+    let initialized = read(&mut stdout)?;
+    assert_eq!(initialized["id"], 1);
+    assert_eq!(initialized["result"]["protocolVersion"], 1);
+    assert_eq!(initialized["result"]["agentInfo"]["name"], "caffeine");
+
+    let stdin = child.stdin.as_mut().expect("acp stdin is piped");
+    send(
+        stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":home.0,"mcpServers":[]}}),
+    )?;
+    let opened = read(&mut stdout)?;
+    let session_id = opened["result"]["sessionId"]
+        .as_str()
+        .ok_or("missing ACP session id")?
+        .to_owned();
+    assert_eq!(
+        opened["result"]["configOptions"][0]["currentValue"],
+        "fixture/model-1"
+    );
+
+    let stdin = child.stdin.as_mut().expect("acp stdin is piped");
+    send(
+        stdin,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"session/prompt",
+            "params":{"sessionId":session_id,"prompt":[{"type":"text","text":"hello acp"}]}
+        }),
+    )?;
+    let mut saw_chunk = false;
+    let response = loop {
+        let message = read(&mut stdout)?;
+        if message.get("method") == Some(&serde_json::json!("session/update")) {
+            if message["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && message["params"]["update"]["content"]["text"] == "acp answer"
+            {
+                saw_chunk = true;
+            }
+            continue;
+        }
+        if message.get("id") == Some(&serde_json::json!(3)) {
+            break message;
+        }
+    };
+    assert!(saw_chunk, "missing agent_message_chunk");
+    assert_eq!(response["result"]["stopReason"], "end_turn");
+
+    let stdin = child.stdin.as_mut().expect("acp stdin is piped");
+    send(
+        stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":session_id,"cwd":home.0}}),
+    )?;
+    let resumed = read(&mut stdout)?;
+    assert_eq!(resumed["result"]["sessionId"], session_id);
+
+    let stdin = child.stdin.as_mut().expect("acp stdin is piped");
+    send(
+        stdin,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":5,"method":"session/set_config_option",
+            "params":{"sessionId":session_id,"configId":"model","value":"fixture/model-1"}
+        }),
+    )?;
+    let configured = read(&mut stdout)?;
+    assert_eq!(
+        configured["result"]["configOptions"][0]["currentValue"],
+        "fixture/model-1"
+    );
+
+    let stdin = child.stdin.as_mut().expect("acp stdin is piped");
+    send(
+        stdin,
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"session/unknown","params":{}}),
+    )?;
+    let unknown = read(&mut stdout)?;
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    drop(child.stdin.take());
+    let status = child.wait()?;
+    assert!(status.success(), "acp exited with {status}");
+    provider.join().expect("provider fixture panicked")?;
+    Ok(())
+}
+
+#[test]
+fn ops_commands_manage_trust_plugins_init_cleanup_tips_and_info()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-ops-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state = home.0.join("native-state");
+    std::fs::create_dir_all(&home.0)?;
+    std::fs::write(home.0.join("AGENTS.md"), "project instructions\n")?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", &state)
+            .env_remove("A0LITE_HOME")
+            .output()
+    };
+    let trusted = run(&["trust"])?;
+    assert!(
+        trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trusted.stderr)
+    );
+    assert!(String::from_utf8(trusted.stdout)?.contains("Trusted:"));
+    let initialized = run(&["init", "shared"])?;
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    assert!(home.0.join(".a0lite/extensions").is_dir());
+    assert!(home.0.join(".a0lite/skills").is_dir());
+    let plugin = home.0.join(".a0lite/plugins/team/tool");
+    std::fs::create_dir_all(&plugin)?;
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"team/tool","version":"1.0.0","title":"Tool"}"#,
+    )?;
+    std::fs::write(
+        home.0.join(".a0lite/tips.txt"),
+        "First tip\nFirst   tip\nSecond tip\n",
+    )?;
+    std::fs::write(
+        plugin.join("tool.py"),
+        "@command(\"example\", \"Example\")\nimport pty\n",
+    )?;
+    let inspected: serde_json::Value = serde_json::from_slice(
+        &run(&["plugins", "inspect", plugin.to_str().unwrap(), "--json"])?.stdout,
+    )?;
+    assert_eq!(inspected["python_files"], 1);
+    assert_eq!(inspected["manual_review"], true);
+    let listed = run(&["plugins", "list"])?;
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert!(String::from_utf8(listed.stdout)?.contains("team/tool"));
+    let disabled = run(&["plugins", "off", "team/tool"])?;
+    assert!(
+        disabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disabled.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&run(&["plugins", "--json"])?.stdout)?;
+    assert_eq!(json["plugins"][0]["enabled"], false);
+    let tips = run(&["tips"])?;
+    assert!(
+        tips.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tips.stderr)
+    );
+    let tips_text = String::from_utf8(tips.stdout)?;
+    assert!(tips_text.starts_with("First tip\nSecond tip\n"));
+    assert_eq!(tips_text.matches("First tip").count(), 1);
+    assert_eq!(tips_text.matches("Second tip").count(), 1);
+    let info: serde_json::Value = serde_json::from_slice(&run(&["info", "--json"])?.stdout)?;
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert!(info["untrusted"].as_array().unwrap().is_empty());
+    let untrusted = run(&["trust", "off"])?;
+    assert!(untrusted.status.success());
+    assert!(String::from_utf8(untrusted.stdout)?.contains("Not trusted:"));
+    let chat = caffeine_cli::chat_store::Chat::create(&state, &home.0)?;
+    let active = run(&["sessions"])?;
+    assert!(active.status.success());
+    assert_eq!(String::from_utf8(active.stdout)?.trim(), chat.id);
+    drop(chat);
+    let old_chat = caffeine_cli::chat_store::Chat::create(&state, &home.0)?;
+    let old_id = old_chat.id.clone();
+    drop(old_chat);
+    let meta_file = state.join("chats").join(&old_id).join("meta.json");
+    let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta_file)?)?;
+    meta["updated_at"] = serde_json::json!(0);
+    std::fs::write(&meta_file, serde_json::to_vec(&meta)?)?;
+    let cleaned = run(&["cleanup", "1"])?;
+    assert!(
+        cleaned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(
+        caffeine_cli::chat_store::list_chats(&state)?
+            .iter()
+            .all(|chat| chat.id != old_id)
+    );
+    Ok(())
+}
+
+#[test]
+fn context_and_compact_commands_manage_limits_and_history() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-context-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state = home.0.join("native-state");
+    let global = state.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture",
+            "model":"model-1",
+            "providers":{"fixture":{"url":endpoint,"key":"fixture-token","models":{"model-1":{"body":{}}}}}
+        }))?,
+    )?;
+    let provider = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let body_start;
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "request ended early",
+                ));
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                body_start = index + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&bytes[..body_start]).to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        while bytes.len() < body_start + length {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        let response = "data: {\"choices\":[{\"delta\":{\"content\":\"compact summary\"}}]}\n\ndata: [DONE]\n\n";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response.len(),
+            response
+        )?;
+        Ok(())
+    });
+    let mut chat = caffeine_cli::chat_store::Chat::create(&state, &home.0)?;
+    chat.messages
+        .push(serde_json::json!({"role":"system","content":"system guidance"}));
+    chat.messages
+        .push(serde_json::json!({"role":"user","content":"old question"}));
+    chat.messages
+        .push(serde_json::json!({"role":"assistant","content":"old answer"}));
+    chat.save()?;
+    let id = chat.id.clone();
+    drop(chat);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(args)
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", &state)
+            .env_remove("A0LITE_HOME")
+            .output()
+    };
+    let compacted = run(&["compact", &id, "keep decisions"])?;
+    assert!(
+        compacted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compacted.stderr)
+    );
+    assert!(String::from_utf8(compacted.stdout)?.contains("Context compacted"));
+    provider.join().expect("provider fixture panicked")?;
+    let stored = caffeine_cli::chat_store::Chat::open(&state, &id)?;
+    assert_eq!(stored.messages.len(), 2);
+    assert_eq!(stored.messages[0]["role"], "system");
+    assert_eq!(stored.messages[1]["role"], "user");
+    assert!(
+        stored.messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("compact summary")
+    );
+    drop(stored);
+    let limits = run(&["context", "100k", "150k"])?;
+    assert!(
+        limits.status.success(),
+        "{}",
+        String::from_utf8_lossy(&limits.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&run(&["context", "--json"])?.stdout)?;
+    assert_eq!(json["compact"], 100_000);
+    assert_eq!(json["limit"], 150_000);
     Ok(())
 }
