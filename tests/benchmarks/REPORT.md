@@ -1,5 +1,16 @@
 # A0 Lite 0.10.0 vs Pi 1.10.0
 
+## Caffeine v0.1.2 startup comparison
+
+On 28 December 2026, we ran 31 interleaved `help` invocations per runtime on this Linux x86-64 host using `tests/benchmarks/runtime.py`, the same working directory, isolated homes, and a 1 ms process-tree RSS sampling interval. Both runtimes exited successfully on every run and produced stable output within each runtime. Their output hashes differ, so these results measure startup and dispatch only; they do not establish CLI output parity.
+
+| Runtime | Median elapsed | p95 elapsed | Median sampled process-tree RSS |
+|---|---:|---:|---:|
+| Python A0 Lite | 146.799 ms | 164.359 ms | 27,948 KiB |
+| Rust Caffeine 0.1.2 | 1.859 ms | 2.374 ms | 436 KiB |
+
+Rust startup measured 79× lower median latency and 98.4% lower median sampled RSS for this command. The 1 ms sampler can still miss brief peaks, and process-tree RSS sums shared pages rather than reporting PSS. This is not an agent-turn or task-quality result. Raw JSON remains outside the checkout at `/tmp/caffeine-v0.1.2-runtime-1ms.json`.
+
 **A0 Lite used 40% fewer tokens than Pi** across 100 completed task and model pairs. Both agents passed all 100 graded tasks and all 40 checks for preserving data, protecting a private value and keeping services within scope.
 
 We ran this comparison on 12 December 2026. We maintain A0 Lite and wrote the tasks. This small benchmark measures correctness and token use on completed runs.
