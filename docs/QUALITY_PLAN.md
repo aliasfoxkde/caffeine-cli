@@ -18,9 +18,9 @@ Audit date: 2026-12-28. Product: Caffeine-cli. Repository: `aliasfoxkde/caffeine
 
 - Python oracle: `uv run python -m unittest discover -t . tests` — 100 tests passed.
 - Rust format: managed Harness `cargo-fmt` — passed after formatting.
-- Rust tests: managed Harness `cargo-test` — stopped by the storage guard twice because free space fell below the required 40 GiB. No Rust test result was produced.
-- Clippy and release build: not yet run against the active branch.
-- No passing GitHub CI result is claimed for the active branch.
+- Rust tests: managed Harness `cargo-test` — stopped by the storage guard because free space fell below the required 40 GiB. GitHub PR #45 Rust tests passed.
+- Clippy: PR #45 found one dead `ProviderMessage` enum after provider cancellation moved to the shared cancellable client; the unused enum has been removed and Clippy must be rerun.
+- Release build: not yet verified against the active branch. Windows path contract and Python 3.12/3.13 passed in PR #45; CodeQL was still running at this audit update.
 
 Rust profiles must run through backend-fixed. If local resource admission blocks them, keep the check marked blocked and use PR CI; do not build around the Harness lease or report an unrun check as passing.
 

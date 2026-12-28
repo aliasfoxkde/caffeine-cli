@@ -243,11 +243,6 @@ fn append_tool_results(messages: &mut Vec<Value>, calls: &[Value], start: usize,
     }
 }
 
-enum ProviderMessage {
-    Text(String),
-    Done(Result<crate::provider::ProviderReply, ProviderError>),
-}
-
 fn provider_reply<F>(
     provider: &Provider,
     model: &str,
