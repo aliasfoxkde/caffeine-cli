@@ -3,12 +3,18 @@ name: Cross-platform release
 on:
   push:
     tags: ["v*.*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version-and-commit release tag to build
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -31,7 +37,7 @@ jobs:
             binary: caffeine.exe
             deb: false
           - id: macos-x86_64
-            os: macos-15-intel
+            os: macos-26-intel
             target: x86_64-apple-darwin
             asset: caffeine-macos-x86_64
             arm_asset: caffeine-macos-aarch64
@@ -43,13 +49,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
       - name: Verify source tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           expected="v${version}.$(git rev-parse HEAD)"
-          if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
-            echo "Tag must be $expected, got $GITHUB_REF_NAME" >&2
+          if [[ "$RELEASE_TAG" != "$expected" ]]; then
+            echo "Tag must be $expected, got $RELEASE_TAG" >&2
             exit 1
           fi
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
@@ -111,6 +120,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -128,11 +138,12 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           notes="Caffeine-cli ${version}. Native Rust CLI includes provider/model selection, stateless and persistent agent turns, config and session operations, explicit opt-in local tools, MCP stdio, authenticated loopback HTTP API, and ACP stdio. Assets: Linux x86_64 binary and Debian package, Windows x86_64 executable, macOS Intel and Apple Silicon binaries, plus SHA-256 checksums. The setup-specific caffeine-amortyx wrapper is not included. Exact Python behavioral parity, executable plugin loading, remote API access, and platform signing/notarization remain incomplete. See README.md and SECURITY.md for setup and security boundaries."
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --title "$GITHUB_REF_NAME" \
+          gh release create "$RELEASE_TAG" dist/* \
+            --title "$RELEASE_TAG" \
             --notes "$notes" \
             --draft \
             --verify-tag
