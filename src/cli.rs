@@ -20,6 +20,12 @@ pub fn normalize_aliases(launch: &mut Launch) {
                 .command
                 .splice(0..1, ["chat".to_owned(), "new".to_owned()]);
         }
+        Some("thinking" | "effort") => launch.command[0] = "reasoning".to_owned(),
+        Some("resume") => {
+            launch
+                .command
+                .splice(0..1, ["chat".to_owned(), "resume".to_owned()]);
+        }
         _ => {}
     };
 }
@@ -138,5 +144,15 @@ mod tests {
         let mut launch = parse_args(args(&["new", "--jsonl"])).unwrap();
         normalize_aliases(&mut launch);
         assert_eq!(launch.command, ["chat", "new", "--jsonl"]);
+
+        for alias in ["thinking", "effort"] {
+            let mut launch = parse_args(args(&[alias, "high"])).unwrap();
+            normalize_aliases(&mut launch);
+            assert_eq!(launch.command, ["reasoning", "high"]);
+        }
+
+        let mut launch = parse_args(args(&["resume", "abc"])).unwrap();
+        normalize_aliases(&mut launch);
+        assert_eq!(launch.command, ["chat", "resume", "abc"]);
     }
 }

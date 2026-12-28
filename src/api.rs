@@ -1,0 +1,575 @@
+use crate::chat_store::Chat;
+use crate::chat_store::ChatInfo;
+use crate::runtime::{Runtime, RuntimeError, load_snapshot};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+const HEADER_LIMIT: usize = 16 * 1024;
+const BODY_LIMIT: usize = 1024 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+
+struct ApiState {
+    token: String,
+    allow_tools: bool,
+    cwd: std::path::PathBuf,
+    paths: crate::paths::Paths,
+    connections: Arc<AtomicUsize>,
+}
+
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl ConnectionPermit {
+    fn acquire(connections: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut current = connections.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_CONNECTIONS {
+                return None;
+            }
+            match connections.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(Arc::clone(connections))),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug)]
+struct Request {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+enum RequestError {
+    TooLarge(usize),
+    BadRequest(String),
+    Io,
+}
+
+pub fn run(port: u16, allow_tools: bool) -> ExitCode {
+    let (token, generated) = match std::env::var("CAFFEINE_API_TOKEN") {
+        Ok(token) if !token.is_empty() => (token, false),
+        Ok(_) => {
+            eprintln!("Error[config_error]: CAFFEINE_API_TOKEN must not be empty");
+            return ExitCode::FAILURE;
+        }
+        Err(_) => match generate_token() {
+            Ok(token) => (token, true),
+            Err(error) => {
+                eprintln!("Error[config_error]: could not generate an API token: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    if token.len() < 16 {
+        eprintln!("Error[config_error]: CAFFEINE_API_TOKEN must contain at least 16 characters");
+        return ExitCode::FAILURE;
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("Error[runtime_error]: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let paths = match crate::paths::Paths::from_environment(crate::paths::install_root()) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("Error[config_error]: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("Error[api_bind_error]: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let address = match listener.local_addr() {
+        Ok(address) => address,
+        Err(error) => {
+            eprintln!("Error[api_bind_error]: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("Caffeine API: http://{address}");
+    if generated {
+        eprintln!("Caffeine API token: {token}");
+    }
+    let _ = io::stdout().flush();
+    let state = Arc::new(ApiState {
+        token,
+        allow_tools,
+        cwd,
+        paths,
+        connections: Arc::new(AtomicUsize::new(0)),
+    });
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            continue;
+        };
+        let Some(permit) = ConnectionPermit::acquire(&state.connections) else {
+            let mut stream = stream;
+            let _ = send_error(
+                &mut stream,
+                503,
+                "server_busy",
+                "too many concurrent API requests",
+            );
+            continue;
+        };
+        let state = Arc::clone(&state);
+        let spawn = std::thread::Builder::new().spawn(move || {
+            let _permit = permit;
+            handle_connection(stream, &state);
+        });
+        if let Err(error) = spawn {
+            eprintln!("API request worker could not start: {error}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn generate_token() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)?;
+    let mut token = String::with_capacity(64);
+    for byte in bytes {
+        token.push_str(&format!("{byte:02x}"));
+    }
+    Ok(token)
+}
+
+fn handle_connection(mut stream: TcpStream, state: &ApiState) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let request = {
+        let mut reader = BufReader::new(&mut stream);
+        match read_request(&mut reader) {
+            Ok(request) => request,
+            Err(RequestError::TooLarge(limit)) => {
+                let _ = send_error(
+                    &mut stream,
+                    413,
+                    "request_too_large",
+                    &format!("request exceeds the {limit}-byte limit"),
+                );
+                return;
+            }
+            Err(RequestError::BadRequest(message)) => {
+                let _ = send_error(&mut stream, 400, "invalid_request", &message);
+                return;
+            }
+            Err(RequestError::Io) => return,
+        }
+    };
+    if !authorized(&request, &state.token) {
+        let _ = send_error(
+            &mut stream,
+            401,
+            "unauthorized",
+            "missing or invalid bearer token",
+        );
+        return;
+    }
+    let (status, response) = route(&request, state);
+    let _ = send_json(&mut stream, status, &response);
+}
+
+fn authorized(request: &Request, token: &str) -> bool {
+    let Some(value) = request.headers.get("authorization") else {
+        return false;
+    };
+    let Some(presented) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(presented.as_bytes(), token.as_bytes())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.iter()
+        .zip(right)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, RequestError> {
+    let mut output = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|_| RequestError::Io)?;
+        if available.is_empty() {
+            return Ok(if output.is_empty() {
+                None
+            } else {
+                Some(output)
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if output.len() + take > limit {
+            return Err(RequestError::TooLarge(limit));
+        }
+        output.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(Some(output));
+        }
+    }
+}
+
+fn read_request<R: BufRead>(reader: &mut R) -> Result<Request, RequestError> {
+    let line = read_line_limited(reader, HEADER_LIMIT)?
+        .ok_or_else(|| RequestError::BadRequest("empty request".to_owned()))?;
+    let line = std::str::from_utf8(&line)
+        .map_err(|_| RequestError::BadRequest("request line is not UTF-8".to_owned()))?
+        .trim_end_matches(['\r', '\n']);
+    let mut parts = line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| RequestError::BadRequest("missing method".to_owned()))?
+        .to_owned();
+    let path = parts
+        .next()
+        .ok_or_else(|| RequestError::BadRequest("missing path".to_owned()))?
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if parts.next().is_none() {
+        return Err(RequestError::BadRequest("missing HTTP version".to_owned()));
+    }
+    let mut headers = HashMap::new();
+    let mut header_bytes = line.len() + 2;
+    loop {
+        let line = read_line_limited(reader, HEADER_LIMIT)?
+            .ok_or_else(|| RequestError::BadRequest("incomplete headers".to_owned()))?;
+        header_bytes += line.len();
+        if header_bytes > HEADER_LIMIT {
+            return Err(RequestError::TooLarge(HEADER_LIMIT));
+        }
+        let line = std::str::from_utf8(&line)
+            .map_err(|_| RequestError::BadRequest("header is not UTF-8".to_owned()))?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(RequestError::BadRequest("malformed header".to_owned()));
+        };
+        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+    }
+    let length = match headers.get("content-length") {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| RequestError::BadRequest("invalid Content-Length".to_owned()))?,
+        None => 0,
+    };
+    if length > BODY_LIMIT {
+        return Err(RequestError::TooLarge(BODY_LIMIT));
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            RequestError::BadRequest("request body ended early".to_owned())
+        } else {
+            RequestError::Io
+        }
+    })?;
+    Ok(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn send_json(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<()> {
+    let body = serde_json::to_vec(value).map_err(io::Error::other)?;
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Bad Request",
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
+fn send_error(stream: &mut TcpStream, status: u16, code: &str, message: &str) -> io::Result<()> {
+    send_json(
+        stream,
+        status,
+        &json!({"error":{"code":code,"message":message,"retryable":false}}),
+    )
+}
+
+fn route(request: &Request, state: &ApiState) -> (u16, Value) {
+    let parts: Vec<&str> = request.path.trim_matches('/').split('/').collect();
+    match (request.method.as_str(), parts.as_slice()) {
+        ("GET", ["v1", "status"]) => (200, crate::commands::status_value()),
+        ("GET", ["v1", "models"]) => runtime_response(|| {
+            let runtime = Runtime::load(&state.cwd, None)?;
+            let models = runtime.models()?;
+            Ok(json!({"provider":runtime.provider.name,"models":models}))
+        }),
+        ("POST", ["v1", "turn"]) => match parse_turn_body(&request.body, state.allow_tools) {
+            Ok((text, tools)) => runtime_response(|| {
+                let runtime = Runtime::load(&state.cwd, None)?;
+                run_stateless_turn(&runtime, &text, tools)
+            }),
+            Err(error) => (error_status(error.code), error_value(&error)),
+        },
+        ("GET", ["v1", "sessions"]) => runtime_response(|| {
+            let chats = crate::chat_store::list_chats(&state.paths.state_home)
+                .map_err(|message| RuntimeError::new("chat_list_error", message))?;
+            let sessions: Vec<Value> = chats.iter().map(chat_info_value).collect();
+            Ok(json!({"sessions":sessions}))
+        }),
+        ("POST", ["v1", "sessions"]) => runtime_response(|| {
+            let chat = Chat::create(&state.paths.state_home, &state.cwd)
+                .map_err(|message| RuntimeError::new("chat_create_error", message))?;
+            Ok(json!({"session":{"id":chat.id,"title":chat.title()}}))
+        }),
+        ("GET", ["v1", "sessions", id]) => runtime_response(|| {
+            let chat = Chat::open(&state.paths.state_home, id).map_err(chat_error)?;
+            Ok(json!({
+                "id": chat.id,
+                "title": chat.title(),
+                "messages": chat.messages
+            }))
+        }),
+        ("DELETE", ["v1", "sessions", id]) => runtime_response(|| {
+            crate::chat_store::clear_chat(&state.paths.state_home, id).map_err(chat_error)?;
+            Ok(json!({"ok":true,"id":id}))
+        }),
+        ("POST", ["v1", "sessions", id, "turns"]) => {
+            match parse_turn_body(&request.body, state.allow_tools) {
+                Ok((text, tools)) => runtime_response(|| run_session_turn(state, id, &text, tools)),
+                Err(error) => (error_status(error.code), error_value(&error)),
+            }
+        }
+        (_, ["v1", "status" | "models" | "turn" | "sessions", ..]) => (
+            405,
+            error_value(&RuntimeError::new(
+                "method_not_allowed",
+                "method is not allowed for this route",
+            )),
+        ),
+        _ => (
+            404,
+            error_value(&RuntimeError::new("not_found", "unknown API route")),
+        ),
+    }
+}
+
+fn runtime_response(action: impl FnOnce() -> Result<Value, RuntimeError>) -> (u16, Value) {
+    match action() {
+        Ok(value) => (200, value),
+        Err(error) => (error_status(error.code), error_value(&error)),
+    }
+}
+
+fn error_status(code: &str) -> u16 {
+    match code {
+        "invalid_arguments" | "invalid_request" => 400,
+        "unauthorized" => 401,
+        "tool_execution_disabled" => 403,
+        "not_found" | "chat_not_found" => 404,
+        "method_not_allowed" => 405,
+        "cancelled" => 408,
+        "provider_retryable" => 503,
+        _ => 500,
+    }
+}
+
+fn error_value(error: &RuntimeError) -> Value {
+    json!({"error":{"code":error.code,"message":error.message,"retryable":error.retryable}})
+}
+
+fn chat_error(message: String) -> RuntimeError {
+    let code = if message.contains("already open") {
+        "chat_busy"
+    } else if message.contains("No such file")
+        || message.contains("cannot find")
+        || message.contains("not found")
+    {
+        "chat_not_found"
+    } else {
+        "chat_error"
+    };
+    RuntimeError::new(code, message)
+}
+
+fn parse_turn_body(body: &[u8], allow_tools: bool) -> Result<(String, bool), RuntimeError> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| RuntimeError::new("invalid_request", error.to_string()))?;
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RuntimeError::new("invalid_arguments", "`text` must be a string"))?;
+    if text.is_empty() {
+        return Err(RuntimeError::new(
+            "invalid_arguments",
+            "`text` must not be empty",
+        ));
+    }
+    let tools = value.get("tools").and_then(Value::as_bool).unwrap_or(false);
+    if tools && !allow_tools {
+        return Err(RuntimeError::new(
+            "tool_execution_disabled",
+            "restart `caffeine serve --allow-tools` to authorize local shell execution",
+        ));
+    }
+    Ok((text.to_owned(), tools))
+}
+
+fn run_stateless_turn(runtime: &Runtime, text: &str, tools: bool) -> Result<Value, RuntimeError> {
+    let mut messages = Vec::new();
+    let cancel = crate::cancel::Token::new();
+    let mut full = String::new();
+    let mut events = Vec::new();
+    let result = runtime.turn(&mut messages, text, tools, &cancel, |event| {
+        if let crate::agent::TurnEvent::TextDelta(chunk) = &event {
+            full.push_str(chunk);
+        }
+        events.push(turn_event_value(&event));
+    })?;
+    Ok(json!({
+        "text": full,
+        "provider": result.provider,
+        "model": result.model,
+        "usage": result.usage,
+        "events": events
+    }))
+}
+
+fn run_session_turn(
+    state: &ApiState,
+    id: &str,
+    text: &str,
+    tools: bool,
+) -> Result<Value, RuntimeError> {
+    let mut chat = Chat::open(&state.paths.state_home, id).map_err(chat_error)?;
+    let mut snapshot = load_snapshot(&state.cwd, None)?;
+    crate::config::merge(&mut snapshot.settings, &chat.settings);
+    let runtime = Runtime::from_snapshot(snapshot, &state.cwd)?;
+    let cancel = crate::cancel::Token::new();
+    let mut full = String::new();
+    let mut events = Vec::new();
+    let result = runtime.turn(&mut chat.messages, text, tools, &cancel, |event| {
+        if let crate::agent::TurnEvent::TextDelta(chunk) = &event {
+            full.push_str(chunk);
+        }
+        events.push(turn_event_value(&event));
+    });
+    if let Ok(turn) = &result {
+        chat.record_turn(&turn.provider, &turn.model, &turn.usage);
+    }
+    chat.save()
+        .map_err(|message| RuntimeError::new("chat_save_error", message))?;
+    let result = result?;
+    Ok(json!({
+        "id": id,
+        "text": full,
+        "provider": result.provider,
+        "model": result.model,
+        "usage": result.usage,
+        "events": events
+    }))
+}
+
+fn turn_event_value(event: &crate::agent::TurnEvent) -> Value {
+    match event {
+        crate::agent::TurnEvent::TextDelta(text) => json!({"type":"text_delta","text":text}),
+        crate::agent::TurnEvent::ToolStart { id, name } => {
+            json!({"type":"tool_start","id":id,"name":name})
+        }
+        crate::agent::TurnEvent::ToolResult { id, name, result } => {
+            json!({"type":"tool_result","id":id,"name":name,"result":result})
+        }
+        crate::agent::TurnEvent::Completed {
+            provider,
+            model,
+            usage,
+        } => json!({"type":"completed","provider":provider,"model":model,"usage":usage}),
+    }
+}
+
+fn chat_info_value(info: &ChatInfo) -> Value {
+    json!({
+        "id": info.id,
+        "created_at": info.created_at,
+        "updated_at": info.updated_at,
+        "provider": info.provider,
+        "model": info.model,
+        "title": info.title,
+        "turns": info.turns,
+        "usage": info.usage
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_permits_are_bounded_and_released() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let permits: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| ConnectionPermit::acquire(&active).expect("permit within limit"))
+            .collect();
+        assert_eq!(active.load(Ordering::Acquire), MAX_CONNECTIONS);
+        assert!(ConnectionPermit::acquire(&active).is_none());
+        drop(permits);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(ConnectionPermit::acquire(&active).is_some());
+    }
+
+    #[test]
+    fn generated_tokens_are_full_length_and_distinct() {
+        let first = generate_token().expect("operating system random source");
+        let second = generate_token().expect("operating system random source");
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+}

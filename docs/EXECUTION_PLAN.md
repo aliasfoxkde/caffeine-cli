@@ -8,13 +8,13 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 
 ## Current verified baseline
 
-- Native commands: `--version`, `help`, `status`, `provider`, `model`, `models`, `config`, stateless `ask`, persistent `chat`, `mcp`, and `pipe --check`.
+- Native commands: `--version`, `help`, `status`, `models`, `config show|get|set|forget`, `context`, `compact`, `trust`, `init`, `cleanup`, `info`, `plugins`, `tips`, `sessions`, `provider`, `model`, `params`, `reasoning`, `cwd`, stateless `ask`, persistent `chat`, `pipe --check`, loopback `serve`, and stdio `acp`.
 - `chat` and bare `caffeine` start an interactive session; `caffeine chat <id>` resumes it. Messages are stored as bounded JSONL with atomic replacement and restrictive Unix permissions. Shell access requires the per-invocation `--tools` grant.
-- MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. CLI ask/chat cancellation is implemented and passes Harness Rust tests; MCP cancellation, local API, ACP, full Python command parity, and executable plugin system remain incomplete. Global JSON config inspection and personal-layer writes are implemented.
-- `caffeine-amortyx` is a standalone model client for Fedora and T5500 on port 8082. It lists both live model catalogs, persists explicit backend/model selection, and sends bounded OpenAI-compatible requests without invoking the base `caffeine` binary. Fedora Turbo and T5500 Turbo each completed a live `OK` request after the T5500 GPU 1 service was restarted from its failed state.
+- MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. `notifications/cancelled` stops in-flight ask/model calls and suppresses their response. The authenticated loopback local API and ACP stdio transport are implemented. All 35 Python command names are mapped to native implementations or documented retirements in [COMMAND_PARITY.json](COMMAND_PARITY.json); external session routing and executable plugins remain retired/disabled. Global JSON config inspection, personal-layer writes, and bounded redacted personal `.env` management through stdin are implemented. Local CLI cancellation, consistent failed-turn history, chat metadata, provider/model/params/reasoning/cwd/title/context/compact/goal controls, ops commands, and executable-relative resource lookup are implemented.
+- The broad command/API/ACP feature branch is rebased onto current `main` at `7de82d4` and is under PR #45 (`analysis/rust-rewrite-gaps`). Head `7778c6a` passed Rust checks (format, tests, Clippy, optimized release build), Python 3.12/3.13, Windows path contracts, and CodeQL. This verifies the commit's CI gates, not full Python behavioral parity or production readiness.
 - Phase 1 is merged in `db366ed`; phase 2 create/resume and chat management are merged in `7f6c739` and `863f741`. The `native-chat-locking` branch adds exclusive per-chat process locks; local Harness validation passed 35 library and 14 process/parity tests plus format, Clippy, and release build.
-- The current `caffeine` symlink points to the Dec 18 `local-isolated-chat` binary, which reports ready but does not support current `provider`, `model`, or `config` commands. The installed binary is stale and must be replaced with a tested build from current source; do not overwrite the Python `a0lite` installation or its state.
-- Existing checks and release facts are maintained in [QUALITY_PLAN.md](QUALITY_PLAN.md). Re-read CI and GitHub state before release actions.
+- The local `caffeine` install still points to `~/.local/share/caffeine-cli/releases/local-harness-0041238/caffeine` and reports version 0.1.1. The next package version is 0.1.2; promotion is pending PR merge and tagged release artifact smoke checks. Python `a0lite` and its state were not replaced.
+- The separate `caffeine` binary remains installed without replacing Python `a0lite`. Existing release facts and current gaps are maintained in [QUALITY_PLAN.md](QUALITY_PLAN.md). Re-read CI and GitHub state before release actions.
 
 ## Phase 0 — Land the verified baseline
 
@@ -23,8 +23,8 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 - [x] Confirm PR #18 still targets the intended base and its head matches the reviewed source.
 - [x] Require green Rust, Python 3.12/3.13, CodeQL, dependency review, and workflow lint checks.
 - [x] Merge the security/release baseline; preserve the current public release and installed Python command.
-- [ ] Build the next release as a draft from the merged source; inspect Linux binary, DEB, Windows, macOS, checksums, notes, and provenance before publishing.
-- [ ] Install a validated current-source binary under a new versioned path, then atomically move the `caffeine` symlink and retain the old binary for comparison; leave `a0lite` and its state untouched.
+- [x] Build the v0.1.1 draft and verify Linux binary, DEB, Windows, macOS cross-compile formats, and checksums; keep it unpublished until immutable-release settings and final smoke checks are complete.
+- [x] Verify installed `caffeine` uses the new binary and the prior binary remains available as `caffeine-previous`; leave `a0lite` and its state untouched.
 
 ### Exit gate
 
@@ -53,12 +53,12 @@ An explicitly granted `caffeine ask --tools ...` can complete a provider → ter
 - [x] Create per-chat storage under `CAFFEINE_HOME` with atomic writes, restrictive Unix permissions, bounded JSONL records, and corruption checks.
 - [x] Add interactive chat create/resume by stable ID with human and JSONL modes.
 - [x] Add chat list, clear, and export commands with stable IDs and bounded outputs.
-- [x] Persist system/user/assistant/tool messages without credentials, hidden reasoning, or environment values; provider/model/timestamp/usage metadata is pending.
+- [x] Persist system/user/assistant/tool messages without credentials, hidden reasoning, or environment values. Chat metadata preserves unknown fields and records provider, model, created/updated timestamps, turns, cumulative usage, and title.
 - [x] Verify bare native startup, cross-process resume, persisted transcript, chat listing/export/clear, corrupted-history deletion, exclusive locking, permissions, formatting, tests, Clippy, and release build through backend-fixed Harness.
-- [~] Add cancellation and shutdown handling; CLI Ctrl-C now cancels provider I/O and terminates active granted terminal process trees. Verify the slice; MCP cancellation and graceful shutdown remain open.
+- [~] Add cancellation and shutdown handling; persist a consistent incomplete-turn state and report whether a tool may still be running. Local SIGINT/SIGTERM provider and terminal cancellation, MCP `notifications/cancelled`, consistent tool-result pairing, and exit code 130 are implemented; in-flight worker reporting and API/ACP cancellation remain pending.
 - [x] Prevent concurrent opens/clears of the same chat with an OS-level exclusive lock; separate chat IDs remain independent.
 - [x] Persist bounded `--config` overrides as a private per-chat layer for new `--isolated` chats; resume merges that saved layer before process-local launch overrides.
-- [~] Port command aliases and argument normalization from the Python registry; preserve output shape where AI automation depends on it. `?`, `new`, `exit`, and `quit` paths are implemented; the registry and remaining commands are open.
+- [~] Port command aliases and argument normalization from the Python registry; preserve output shape where AI automation depends on it. `?`, `new`, and `thinking`/`effort` normalize before dispatch; interactive `/exit`, `/quit`, `/help`, `/continue`, `/params`, `/reasoning`, `/model`, `/provider`, `/title`, and `/cwd` are implemented; the full registry remains open.
 - [ ] Differential-test create, resume, clear, malformed history, permission failure, interrupted writes, and parallel chat behavior against the Python oracle.
 
 ### Exit gate
@@ -69,11 +69,11 @@ Chats survive restart, remain isolated, recover predictably from interruption/co
 
 ### Tasks
 
-- [~] Snapshot all 35 default Python command names, aliases, options, owners, and current Rust mappings in [COMMAND_PARITY.json](COMMAND_PARITY.json). Source-based side-effect/error notes are recorded for all 17 P0 commands; exact differential fixtures remain open for every command.
-- [~] Port the registry and dispatcher before command implementations so unsupported and available commands are accurately discoverable. The Rust help alias `?` and `new` → `chat new` normalize before dispatch; the complete registry, aliases and argument contracts remain open.
+- [~] Snapshot all 35 default Python command names, aliases, options, owners, and current Rust mappings in [COMMAND_PARITY.json](COMMAND_PARITY.json). The native catalog exposes 24 commands plus subcommands; 22 parity rows are implemented and 13 are explicitly retired with replacements or safety rationale. Exact Python/Rust differential fixtures remain open for every command.
+- [~] Port the registry and dispatcher before command implementations so unsupported and available commands are accurately discoverable. Aliases `?`, `new`, `resume`, `thinking`, and `effort` normalize before dispatch; help lists the native catalog. Interactive goal rounds are implemented; full Python registry metadata and exact argument contracts remain open.
 - [x] Port core JSON config inspection and personal-layer `set`/`forget` with JSON Pointer, redaction, file locking, bounded atomic writes, and isolated process tests.
-- [~] Port remaining core operational commands: direct provider/model selection is implemented with configured-provider validation and atomic related-setting writes; skills, files/context, terminal management, and diagnostics remain.
-- [ ] Port remaining built-ins only when they serve agent operation or automation; document any intentionally dropped command with its replacement and safety rationale.
+- [~] Port remaining core operational commands: direct provider/model selection, effective `params` and `reasoning`, `cwd`, chat title, `trust`, `init`, `info`, `cleanup`, `plugins` discovery/conversion inspection, `tips`, `sessions`, `context`, `compact`, interactive goal rounds, and interactive chat commands are implemented. Persistent terminal management, pause/message steering, and remaining UI-only diagnostics are retired as recorded in [COMMAND_PARITY.json](COMMAND_PARITY.json).
+- [x] Port remaining built-ins only when they serve agent operation or automation; document any intentionally dropped command with its replacement and safety rationale. UI-only, steering, persistent-shell, update, image, and transcript commands are recorded as retired with replacements; goal rounds run in interactive chat.
 - [ ] Keep stdout/stderr/exit-code contracts stable for scripts; add `--json` or JSONL responses for structured operations.
 - [ ] Gate each command on Python/Rust process comparisons over isolated state, including side effects and failure cases.
 
@@ -85,12 +85,12 @@ Every command in the published native catalog is implemented or explicitly retir
 
 ### Tasks
 
-- [ ] Define versioned request, event, error, capability, and cancellation types independent of transports.
-- [~] Implement MCP stdio first, with bounded frames, clean stdout, tool discovery, per-request authorization, and structured errors. Current server supports modern discovery/requests and the legacy initialize/ping/tools/list/call flow, with status, models, and shell-disabled ask tools through the shared turn service; OS process access is the trust boundary, and cancellation is pending.
-- [ ] Implement a loopback-only local API with explicit bind control, authentication token handling, request limits, and session ownership.
-- [ ] Implement ACP over the same dispatcher with correct lifecycle, resume, cancellation, and capability negotiation.
-- [ ] Ensure CLI, MCP, API, and ACP call the same runtime services; adapters may translate envelopes but may not duplicate agent logic.
-- [ ] Test malformed/oversized frames, concurrent clients, disconnects, cancellation, auth denial, and cross-session isolation.
+- [~] Define versioned request, event, error, capability, and cancellation types independent of transports. `runtime.rs` owns shared snapshot preparation, typed runtime errors, cancellation tokens, and the turn entry point used by API and ACP; CLI and MCP still call `agent::run_turn` through their own adapters.
+- [~] Implement MCP stdio first, with bounded frames, clean stdout, tool discovery, per-request authorization, and structured errors. Current server supports modern discovery/requests and the legacy initialize/ping/tools/list/call flow, with status, models, and shell-disabled ask tools through the shared turn service; OS process access is the trust boundary. `notifications/cancelled` cancels in-flight ask/model requests without a response; broader concurrent-session and failure-boundary coverage remains open.
+- [x] Implement a loopback-only local API with explicit bind control, authentication token handling, request limits, and session ownership. `caffeine serve [--port <port>] [--allow-tools]` binds `127.0.0.1`, requires a bearer token, limits requests to 1 MiB, and reuses stored chats with their process locks.
+- [x] Implement ACP over the same dispatcher with correct lifecycle, resume, cancellation, and capability negotiation. `caffeine acp` handles initialize, new/resume, prompt, cancel, and model config selection over bounded JSON-RPC lines.
+- [~] Ensure CLI, MCP, API, and ACP call the same runtime services; adapters may translate envelopes but may not duplicate agent logic. All four call the shared turn loop and cancellation token; API and ACP use `runtime.rs` for snapshot preparation, while CLI and MCP still keep local setup wrappers.
+- [~] Test malformed/oversized frames, concurrent clients, disconnects, cancellation, auth denial, and cross-session isolation. API auth denial/session lifecycle and ACP initialize/new/resume/prompt/config flows have loopback tests; broader concurrent-client, disconnect, and oversized-frame tests remain open.
 
 ### Exit gate
 
@@ -100,12 +100,12 @@ CLI and MCP can execute the same fixture task and return equivalent typed outcom
 
 ### Tasks
 
-- [~] Finish config precedence, trust roots, `.env` parsing, variable expansion, per-chat overrides, write/forget behavior, atomicity, and permissions. Personal `.env` values now have bounded stdin-only set, redacted show/get, forget, locked atomic writes, and strict variable names. Exact Python setter byte parity and adversarial name/value/permission/symlink cases are covered. PR #37 CI passed Rust formatting, tests, Clippy, rustdoc, Python 3.12/3.13, and Windows path contracts; local Harness jobs remain queued behind the shared Cargo lease.
-- [ ] Load enabled extensions once from trusted roots at startup; validate schema, version, source hash, and nearest-root precedence.
-- [ ] Support declarative prompt, format, and routing rules without executing arbitrary code.
-- [ ] Build a conversion inspector for Python plugins: inventory hooks/capabilities, identify supported declarative equivalents, and emit an explicit manual-review report for unsupported behavior.
-- [ ] If scripting is required, run scripts in an isolated worker with denied-by-default capabilities, immutable approvals, CPU/memory/time/message limits, bounded IPC, crash recovery, and revocation.
-- [ ] Test malicious manifests, path traversal, symlink escapes, hash changes, worker hangs/crashes, resource exhaustion, and denied capabilities.
+- [x] Finish config precedence, trust roots, `.env` parsing, variable expansion, per-chat overrides, write/forget behavior, atomicity, and permissions.
+- [~] Load enabled extensions once from trusted roots at startup; validate schema, version, source hash, and nearest-root precedence. Manifest validation and nearest-root discovery are implemented and used by info/plugins; source hashes and startup extension loading remain open while execution stays disabled.
+- [~] Support declarative prompt, format, and routing rules without executing arbitrary code. Manifest commands/formatting/config schema are parsed and validated; applying declarative rules remains open.
+- [x] Build a conversion inspector for Python plugins: inventory hooks/capabilities, identify supported declarative equivalents, and emit an explicit manual-review report for unsupported behavior. `caffeine plugins inspect <path> [--json]` emits the bounded report.
+- [~] If scripting is required, run scripts in an isolated worker with denied-by-default capabilities, immutable approvals, CPU/memory/time/message limits, bounded IPC, crash recovery, and revocation. No scripting worker is enabled: Python plugin files are reported for manual review and execution stays denied by default.
+- [~] Test malicious manifests, path traversal, symlink escapes, hash changes, worker hangs/crashes, resource exhaustion, and denied capabilities. Manifest/symlink/size rejection and conversion-report tests exist; worker and hash-change tests remain inapplicable until a worker exists.
 
 ### Exit gate
 
@@ -117,7 +117,6 @@ Extensions load deterministically from trusted roots. Conversion never silently 
 
 - [ ] Implement provider selection and route policy as a typed decision with a recorded chosen route and rationale code.
 - [ ] Integrate Amortyx via the provider contract with isolated credentials and explicit route errors.
-- [x] Add the setup-specific `caffeine-amortyx` direct endpoint wrapper with live model discovery, explicit selection, separate state, and no base-CLI dependency.
 - [ ] Integrate OpenCodifier for structured decisions only; validate schemas and preserve `verify`/`abstain` results.
 - [ ] Evaluate `llm.asm` through the same provider interface and compare output quality, latency, memory, and reliability before enabling it.
 - [ ] Prohibit silent provider switching. A failed selected route returns its provider, stage, stable code, retryability, and whether partial output was emitted.

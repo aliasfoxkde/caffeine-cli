@@ -1,23 +1,39 @@
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 const FRAME_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_ACTIVE_REQUESTS: usize = 8;
+
+#[derive(Default)]
+struct ServerState {
+    initialize_seen: bool,
+    initialized: bool,
+}
+
+struct ActiveRequest {
+    token: crate::cancel::Token,
+    cancelled: Arc<AtomicBool>,
+}
 
 pub fn run() -> std::process::ExitCode {
     let stdin = io::stdin();
     let mut input = stdin.lock();
-    let stdout = io::stdout();
-    let mut output = stdout.lock();
-    let mut initialize_seen = false;
-    let mut initialized = false;
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let active: Arc<Mutex<HashMap<String, ActiveRequest>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     loop {
+        workers.retain(|worker| !worker.is_finished());
         let frame = match read_frame(&mut input) {
             Ok(Some(frame)) => frame,
-            Ok(None) => return std::process::ExitCode::SUCCESS,
+            Ok(None) => break,
             Err(FrameError::TooLarge) => {
                 if write_response(
-                    &mut output,
+                    &mut io::stdout().lock(),
                     error_response(Value::Null, -32600, "request exceeds the 1 MiB limit"),
                 )
                 .is_err()
@@ -35,7 +51,7 @@ pub fn run() -> std::process::ExitCode {
             Ok(request) => request,
             Err(_) => {
                 if write_response(
-                    &mut output,
+                    &mut io::stdout().lock(),
                     error_response(Value::Null, -32700, "invalid JSON"),
                 )
                 .is_err()
@@ -45,13 +61,107 @@ pub fn run() -> std::process::ExitCode {
                 continue;
             }
         };
+        if request.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            if let Some(request_id) = request.pointer("/params/requestId") {
+                let key = request_id_key(request_id);
+                if let Some(entry) = lock(&active).get(&key) {
+                    entry.token.request();
+                    entry.cancelled.store(true, Ordering::SeqCst);
+                }
+            }
+            continue;
+        }
+        if spawns_worker(&request) {
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let key = request_id_key(&id);
+            let token = crate::cancel::Token::new();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let admission = admit_request(
+                &mut lock(&active),
+                key.clone(),
+                ActiveRequest {
+                    token: token.clone(),
+                    cancelled: cancelled.clone(),
+                },
+            );
+            if let Err(error) = admission {
+                let (code, message) = match error {
+                    AdmissionError::DuplicateId => (-32600, "request id is already active"),
+                    AdmissionError::AtCapacity => (-32000, "MCP request capacity reached"),
+                };
+                if write_response(&mut io::stdout().lock(), error_response(id, code, message))
+                    .is_err()
+                {
+                    return std::process::ExitCode::FAILURE;
+                }
+                continue;
+            }
+            let state = Arc::clone(&state);
+            let active = Arc::clone(&active);
+            workers.push(thread::spawn(move || {
+                let result = handle_request(&request, &state, &token);
+                lock(&active).remove(&key);
+                if cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let RequestResult::Response(response) = result {
+                    let _ = write_response(&mut io::stdout().lock(), response);
+                }
+            }));
+            continue;
+        }
         if let RequestResult::Response(response) =
-            handle_request(&request, &mut initialize_seen, &mut initialized)
-            && write_response(&mut output, response).is_err()
+            handle_request(&request, &state, &crate::cancel::Token::new())
+            && write_response(&mut io::stdout().lock(), response).is_err()
         {
             return std::process::ExitCode::FAILURE;
         }
     }
+    for worker in workers {
+        let _ = worker.join();
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AdmissionError {
+    DuplicateId,
+    AtCapacity,
+}
+
+fn admit_request(
+    active: &mut HashMap<String, ActiveRequest>,
+    key: String,
+    request: ActiveRequest,
+) -> Result<(), AdmissionError> {
+    if active.contains_key(&key) {
+        return Err(AdmissionError::DuplicateId);
+    }
+    if active.len() >= MAX_ACTIVE_REQUESTS {
+        return Err(AdmissionError::AtCapacity);
+    }
+    active.insert(key, request);
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn request_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_else(|_| "null".to_owned())
+}
+
+fn spawns_worker(request: &Value) -> bool {
+    request.get("id").is_some()
+        && request.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && matches!(
+            request.pointer("/params/name").and_then(Value::as_str),
+            Some("caffeine_ask" | "caffeine_models")
+        )
 }
 
 #[derive(Debug)]
@@ -113,8 +223,8 @@ enum RequestResult {
 
 fn handle_request(
     request: &Value,
-    initialize_seen: &mut bool,
-    initialized: &mut bool,
+    state: &Arc<Mutex<ServerState>>,
+    cancel: &crate::cancel::Token,
 ) -> RequestResult {
     let Some(object) = request.as_object() else {
         return RequestResult::Response(error_response(
@@ -139,8 +249,11 @@ fn handle_request(
         ));
     };
     let Some(id) = id else {
-        if method == "notifications/initialized" && *initialize_seen {
-            *initialized = true;
+        if method == "notifications/initialized" {
+            let mut state = lock(state);
+            if state.initialize_seen {
+                state.initialized = true;
+            }
         }
         return RequestResult::Notification;
     };
@@ -170,15 +283,16 @@ fn handle_request(
         ));
     }
     if method == "initialize" {
-        if *initialize_seen {
+        let mut state = lock(state);
+        if state.initialize_seen {
             return RequestResult::Response(error_response(
                 id,
                 -32600,
                 "initialize may only be called once",
             ));
         }
-        *initialize_seen = true;
-    } else if !modern && !*initialized && method != "ping" {
+        state.initialize_seen = true;
+    } else if !modern && method != "ping" && !lock(state).initialized {
         return RequestResult::Response(error_response(id, -32002, "server is not initialized"));
     }
     let result = match method {
@@ -202,7 +316,7 @@ fn handle_request(
                 json!({"tools":tools()})
             }
         }
-        "tools/call" => match call_tool(&params) {
+        "tools/call" => match call_tool(&params, cancel) {
             Ok(mut result) => {
                 if modern {
                     result["resultType"] = json!("complete");
@@ -229,7 +343,7 @@ fn tools() -> Value {
     ])
 }
 
-fn call_tool(params: &Value) -> Result<Value, String> {
+fn call_tool(params: &Value, cancel: &crate::cancel::Token) -> Result<Value, String> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -255,7 +369,7 @@ fn call_tool(params: &Value) -> Result<Value, String> {
             if prompt.is_empty() || prompt.len() > FRAME_LIMIT {
                 return Err("prompt must contain 1 byte to 1 MiB".to_owned());
             }
-            Ok(match ask(prompt) {
+            Ok(match ask(prompt, cancel) {
                 Ok(result) => result,
                 Err(message) if message.contains("restart this command with `--tools`") => tool_error(
                     "provider requested local shell access; MCP calls do not authorize tool execution".to_owned(),
@@ -286,7 +400,7 @@ fn models() -> Result<Value, String> {
     Ok(tool_result(result.to_string(), Some(result)))
 }
 
-fn ask(prompt: &str) -> Result<Value, String> {
+fn ask(prompt: &str, cancel: &crate::cancel::Token) -> Result<Value, String> {
     let snapshot = load_snapshot()?;
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let system_prompt = crate::agent::system_prompt(&snapshot, &cwd)?;
@@ -306,6 +420,7 @@ fn ask(prompt: &str) -> Result<Value, String> {
             input: prompt,
             messages: &mut messages,
             allow_tools: false,
+            cancel,
         },
         |event| match event {
             crate::agent::TurnEvent::TextDelta(delta) => {
@@ -335,9 +450,7 @@ fn ask(prompt: &str) -> Result<Value, String> {
 
 fn load_snapshot() -> Result<crate::config::Snapshot, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let paths = crate::paths::Paths::from_environment(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
-    )?;
+    let paths = crate::paths::Paths::from_environment(crate::paths::install_root())?;
     let roots = paths.roots(&cwd, &paths.trust_answers(), false)?;
     let mut snapshot = crate::config::load(&roots)?;
     snapshot.environment.extend(
@@ -390,6 +503,30 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn active_request() -> ActiveRequest {
+        ActiveRequest {
+            token: crate::cancel::Token::new(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn bounds_active_workers_and_rejects_duplicate_ids() {
+        let mut active = HashMap::new();
+        for index in 0..MAX_ACTIVE_REQUESTS {
+            admit_request(&mut active, index.to_string(), active_request()).unwrap();
+        }
+        assert_eq!(
+            admit_request(&mut active, "0".to_owned(), active_request()),
+            Err(AdmissionError::DuplicateId)
+        );
+        assert_eq!(
+            admit_request(&mut active, "overflow".to_owned(), active_request()),
+            Err(AdmissionError::AtCapacity)
+        );
+        assert_eq!(active.len(), MAX_ACTIVE_REQUESTS);
+    }
+
     #[test]
     fn reads_multiple_bounded_jsonrpc_frames() {
         let mut input =
@@ -420,6 +557,12 @@ mod tests {
     #[test]
     fn advertises_only_non_shell_tools_and_rejects_unknown_tools() {
         assert_eq!(tools().as_array().unwrap().len(), 3);
-        assert!(call_tool(&json!({"name":"terminal","arguments":{"command":"id"}})).is_err());
+        assert!(
+            call_tool(
+                &json!({"name":"terminal","arguments":{"command":"id"}}),
+                &crate::cancel::Token::new()
+            )
+            .is_err()
+        );
     }
 }

@@ -373,7 +373,10 @@ fn validate_version(version: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct TempDirectory(PathBuf);
 
@@ -383,8 +386,11 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("a0lite-plugin-test-{}-{stamp}", std::process::id()));
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "a0lite-plugin-test-{}-{stamp}-{sequence}",
+                std::process::id()
+            ));
             fs::create_dir_all(&path)?;
             Ok(Self(path))
         }

@@ -486,14 +486,18 @@ fn write_config_file(path: &Path, settings: &Map<String, Value>) -> Result<(), S
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new() -> Self {
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "caffeine-config-test-{}-{}",
+                "caffeine-config-test-{}-{}-{sequence}",
                 std::process::id(),
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)

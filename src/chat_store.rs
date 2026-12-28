@@ -16,14 +16,21 @@ pub struct Chat {
     pub id: String,
     pub messages: Vec<Value>,
     pub settings: serde_json::Map<String, Value>,
+    metadata: serde_json::Map<String, Value>,
     folder: PathBuf,
     _lock: File,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChatInfo {
     pub id: String,
     pub created_at: u64,
+    pub updated_at: Option<u64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub title: Option<String>,
+    pub turns: u64,
+    pub usage: Option<Value>,
 }
 
 impl Chat {
@@ -62,7 +69,13 @@ impl Chat {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    let metadata = json!({"version":1,"id":id,"created_at":created,"cwd":cwd.to_string_lossy()});
+                    let metadata = json!({
+                        "version":1,
+                        "id":id,
+                        "created_at":created,
+                        "updated_at":created,
+                        "cwd":cwd.to_string_lossy()
+                    });
                     write_atomic(
                         &folder.join("meta.json"),
                         &serde_json::to_vec(&metadata).map_err(|error| error.to_string())?,
@@ -71,6 +84,10 @@ impl Chat {
                         id,
                         messages: Vec::new(),
                         settings: serde_json::Map::new(),
+                        metadata: metadata
+                            .as_object()
+                            .cloned()
+                            .expect("chat metadata is an object"),
                         folder,
                         _lock: lock,
                     });
@@ -107,6 +124,10 @@ impl Chat {
         {
             return Err("chat metadata does not match its ID or supported version".to_owned());
         }
+        let metadata = metadata
+            .as_object()
+            .cloned()
+            .ok_or_else(|| "chat metadata must be a JSON object".to_owned())?;
         let settings = read_chat_settings(&folder)?;
         let messages_file = folder.join("messages.jsonl");
         match fs::symlink_metadata(&messages_file) {
@@ -115,6 +136,7 @@ impl Chat {
                     id: id.to_owned(),
                     messages: Vec::new(),
                     settings,
+                    metadata,
                     folder,
                     _lock: lock,
                 });
@@ -144,15 +166,17 @@ impl Chat {
             id: id.to_owned(),
             messages,
             settings,
+            metadata,
             folder,
             _lock: lock,
         })
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&mut self) -> Result<(), String> {
         if self.messages.len() > MESSAGE_LIMIT {
             return Err("chat history exceeds the 10,000 message limit".to_owned());
         }
+        validate_tool_pairs(&self.messages)?;
         let mut contents = Vec::new();
         for message in &self.messages {
             if !message.is_object() || message.get("role").and_then(Value::as_str).is_none() {
@@ -164,7 +188,83 @@ impl Chat {
                 return Err("chat history exceeds the 16 MiB limit".to_owned());
             }
         }
-        write_atomic(&self.folder.join("messages.jsonl"), &contents)
+        write_atomic(&self.folder.join("messages.jsonl"), &contents)?;
+        self.metadata
+            .insert("updated_at".to_owned(), json!(unix_time()));
+        let metadata = serde_json::to_vec(&Value::Object(self.metadata.clone()))
+            .map_err(|error| error.to_string())?;
+        if metadata.len() as u64 > CHAT_CONFIG_LIMIT {
+            return Err("chat metadata exceeds the 1 MiB limit".to_owned());
+        }
+        write_atomic(&self.folder.join("meta.json"), &metadata)
+    }
+
+    pub fn record_turn(&mut self, provider: &str, model: &str, usage: &Value) {
+        self.metadata.insert("provider".to_owned(), json!(provider));
+        self.metadata.insert("model".to_owned(), json!(model));
+        let turns = self
+            .metadata
+            .get("turns")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            .saturating_add(1);
+        self.metadata.insert("turns".to_owned(), json!(turns));
+        if let Some(usage) = usage.as_object() {
+            let mut total = self
+                .metadata
+                .get("usage")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (key, value) in usage {
+                if let Some(number) = value.as_u64() {
+                    let sum = total
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default()
+                        .saturating_add(number);
+                    total.insert(key.clone(), json!(sum));
+                }
+            }
+            if !total.is_empty() {
+                self.metadata
+                    .insert("usage".to_owned(), Value::Object(total));
+            }
+        }
+    }
+
+    pub fn goal(&self) -> Option<(String, String)> {
+        let goal = self.metadata.get("goal")?.as_object()?;
+        let text = goal.get("text")?.as_str()?.to_owned();
+        let state = goal.get("state")?.as_str()?.to_owned();
+        Some((text, state))
+    }
+
+    pub fn set_goal(&mut self, goal: Option<(&str, &str)>) {
+        match goal {
+            Some((text, state)) => {
+                self.metadata
+                    .insert("goal".to_owned(), json!({"text": text, "state": state}));
+            }
+            None => {
+                self.metadata.remove("goal");
+            }
+        }
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.metadata.get("title").and_then(Value::as_str)
+    }
+
+    pub fn set_title(&mut self, title: Option<&str>) {
+        match title.map(str::trim).filter(|title| !title.is_empty()) {
+            Some(title) => {
+                self.metadata.insert("title".to_owned(), json!(title));
+            }
+            None => {
+                self.metadata.remove("title");
+            }
+        }
     }
 
     pub fn save_settings(
@@ -180,6 +280,45 @@ impl Chat {
         write_atomic(&self.folder.join("config.json"), &contents)?;
         self.settings = settings;
         Ok(())
+    }
+}
+
+fn validate_tool_pairs(messages: &[Value]) -> Result<(), String> {
+    let mut awaiting: Vec<String> = Vec::new();
+    for message in messages {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if role == "tool" {
+            if let Some(id) = message.get("tool_call_id").and_then(Value::as_str)
+                && let Some(index) = awaiting.iter().position(|pending| pending == id)
+            {
+                awaiting.remove(index);
+            }
+            continue;
+        }
+        if !awaiting.is_empty() {
+            return Err("refusing to persist a chat with an unanswered tool call".to_owned());
+        }
+        if role == "assistant"
+            && let Some(calls) = message.get("tool_calls").and_then(Value::as_array)
+        {
+            for (index, call) in calls.iter().enumerate() {
+                let id = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("call_{}", index + 1));
+                awaiting.push(id);
+            }
+        }
+    }
+    if awaiting.is_empty() {
+        Ok(())
+    } else {
+        Err("refusing to persist a chat with an unanswered tool call".to_owned())
     }
 }
 
@@ -260,6 +399,24 @@ pub fn list_chats(state_home: &Path) -> Result<Vec<ChatInfo>, String> {
         chats.push(ChatInfo {
             id: name,
             created_at,
+            updated_at: value.get("updated_at").and_then(Value::as_u64),
+            provider: value
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            model: value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            title: value
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            turns: value
+                .get("turns")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            usage: value.get("usage").cloned(),
         });
     }
     chats.sort_by(|left, right| {
@@ -362,6 +519,13 @@ fn new_id() -> String {
     format!("{:x}{:x}{:x}", nanos, std::process::id(), sequence)
 }
 
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= ID_LIMIT && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
@@ -421,7 +585,10 @@ mod tests {
     use super::{Chat, clear_chat, list_chats};
     use serde_json::{Value, json};
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     struct TempDir(std::path::PathBuf);
 
@@ -431,8 +598,9 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
+            let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "caffeine-chat-store-{}-{nanos}",
+                "caffeine-chat-store-{}-{nanos}-{sequence}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).unwrap();
@@ -444,6 +612,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn save_rejects_unanswered_tool_calls_and_accepts_matching_results() {
+        let temp = TempDir::new();
+        let mut chat = Chat::create(&temp.0.join("state"), &temp.0).unwrap();
+        chat.messages.push(json!({"role":"user","content":"run"}));
+        chat.messages.push(json!({"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"terminal","arguments":"{\"command\":\"true\"}"}}]}));
+        assert!(chat.save().unwrap_err().contains("unanswered tool call"));
+        chat.messages
+            .push(json!({"role":"tool","tool_call_id":"call_1","content":"ok"}));
+        chat.save().unwrap();
+        chat.messages.push(json!({"role":"user","content":"next"}));
+        assert!(chat.save().is_ok());
     }
 
     #[test]
