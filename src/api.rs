@@ -156,6 +156,10 @@ pub fn run(port: u16, allow_tools: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(error) = listener.set_nonblocking(true) {
+        eprintln!("Error[api_bind_error]: could not configure API listener: {error}");
+        return ExitCode::FAILURE;
+    }
     let address = match listener.local_addr() {
         Ok(address) => address,
         Err(error) => {
@@ -175,9 +179,28 @@ pub fn run(port: u16, allow_tools: bool) -> ExitCode {
         paths,
         connections: Arc::new(AtomicUsize::new(0)),
     });
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            continue;
+    let mut workers = Vec::<JoinHandle<()>>::new();
+    while !crate::cancel::requested() {
+        let mut index = 0;
+        while index < workers.len() {
+            if workers[index].is_finished() {
+                let worker = workers.swap_remove(index);
+                let _ = worker.join();
+            } else {
+                index += 1;
+            }
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                eprintln!("Error[api_accept_error]: {error}");
+                return ExitCode::FAILURE;
+            }
         };
         let Some(permit) = ConnectionPermit::acquire(&state.connections) else {
             let mut stream = stream;
@@ -194,9 +217,13 @@ pub fn run(port: u16, allow_tools: bool) -> ExitCode {
             let _permit = permit;
             handle_connection(stream, &state);
         });
-        if let Err(error) = spawn {
-            eprintln!("API request worker could not start: {error}");
+        match spawn {
+            Ok(worker) => workers.push(worker),
+            Err(error) => eprintln!("API request worker could not start: {error}"),
         }
+    }
+    for worker in workers {
+        let _ = worker.join();
     }
     ExitCode::SUCCESS
 }

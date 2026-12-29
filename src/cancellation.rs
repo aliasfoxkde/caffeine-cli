@@ -61,17 +61,26 @@ fn install_handler() -> Result<(), String> {
     }
 
     // POSIX signal handlers may only perform async-signal-safe operations.
-    let previous = unsafe {
+    let previous_int = unsafe {
         libc::signal(
             libc::SIGINT,
             handle_interrupt as *const () as libc::sighandler_t,
         )
     };
-    if previous == libc::SIG_ERR {
-        Err("could not install interrupt handler".to_owned())
-    } else {
-        Ok(())
+    if previous_int == libc::SIG_ERR {
+        return Err("could not install SIGINT handler".to_owned());
     }
+    let previous_term = unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_interrupt as *const () as libc::sighandler_t,
+        )
+    };
+    if previous_term == libc::SIG_ERR {
+        unsafe { libc::signal(libc::SIGINT, previous_int) };
+        return Err("could not install SIGTERM handler".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

@@ -2982,6 +2982,64 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn api_server_exits_cleanly_on_sigint_and_sigterm() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    for signal in ["INT", "TERM"] {
+        let home = TempHome(std::env::temp_dir().join(format!(
+            "caffeine-api-shutdown-{}-{signal}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(&home.0)?;
+        let child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+            .args(["serve", "--port", "0"])
+            .current_dir(&home.0)
+            .env("HOME", &home.0)
+            .env("CAFFEINE_HOME", home.0.join("state"))
+            .env("CAFFEINE_API_TOKEN", "test-api-token-0123456789")
+            .env_remove("A0LITE_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut child = KillOnDrop(child);
+        let stdout = child.0.stdout.take().expect("server stdout is piped");
+        let mut lines = BufReader::new(stdout);
+        let mut startup = String::new();
+        lines.read_line(&mut startup)?;
+        assert!(startup.starts_with("Caffeine API: http://"));
+        let sent = Command::new("/bin/kill")
+            .arg(format!("-{signal}"))
+            .arg(child.0.id().to_string())
+            .status()?;
+        assert!(sent.success(), "could not send SIG{signal} to API child");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(status) = child.0.try_wait()? {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            status.is_some_and(|status| status.success()),
+            "API server did not exit successfully after SIG{signal}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn acp_stdio_initializes_resumes_and_streams_a_turn() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Read, Write};
