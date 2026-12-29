@@ -2528,8 +2528,14 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         }))?,
     )?;
     let (provider_waiting_tx, provider_waiting_rx) = std::sync::mpsc::channel();
+    let (provider_bodies_tx, provider_bodies_rx) = std::sync::mpsc::channel();
     let provider = std::thread::spawn(move || -> std::io::Result<()> {
-        for answer in ["api answer", "stateless answer", "wait for cancellation"] {
+        for answer in [
+            "api answer",
+            "isolated answer",
+            "stateless answer",
+            "wait for cancellation",
+        ] {
             let (mut stream, _) = listener.accept()?;
             let mut bytes = Vec::new();
             let mut chunk = [0u8; 2048];
@@ -2565,6 +2571,9 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
                 }
                 bytes.extend_from_slice(&chunk[..count]);
             }
+            provider_bodies_tx
+                .send(bytes[body_start..body_start + length].to_vec())
+                .map_err(std::io::Error::other)?;
             if answer == "wait for cancellation" {
                 provider_waiting_tx
                     .send(())
@@ -2680,10 +2689,13 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         "POST",
         &format!("/v1/sessions/{session_id}/turns"),
         Some(token),
-        Some(&serde_json::json!({"text":"hello"})),
+        Some(&serde_json::json!({"text":"alpha-session-private-marker"})),
     )?;
     assert_eq!(status, 200);
     assert!(turned.contains("\"text\":\"api answer\""));
+    let first_provider_body = provider_bodies_rx.recv_timeout(std::time::Duration::from_secs(2))?;
+    let first_provider_body = String::from_utf8(first_provider_body)?;
+    assert!(first_provider_body.contains("alpha-session-private-marker"));
     let (status, stored) = request(
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -2695,6 +2707,44 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     let (status, listed) = request("GET", "/v1/sessions", Some(token), None)?;
     assert_eq!(status, 200);
     assert!(listed.contains(&format!("\"id\":\"{session_id}\"")));
+    let (status, second_created) = request("POST", "/v1/sessions", Some(token), None)?;
+    assert_eq!(status, 200);
+    let second_session_id =
+        json_string_field(&second_created, "id").ok_or("missing second session id")?;
+    let (status, second_turn) = request(
+        "POST",
+        &format!("/v1/sessions/{second_session_id}/turns"),
+        Some(token),
+        Some(&serde_json::json!({"text":"beta-session-private-marker"})),
+    )?;
+    assert_eq!(status, 200);
+    assert!(second_turn.contains("\"text\":\"isolated answer\""));
+    let second_provider_body =
+        provider_bodies_rx.recv_timeout(std::time::Duration::from_secs(2))?;
+    let second_provider_body = String::from_utf8(second_provider_body)?;
+    assert!(second_provider_body.contains("beta-session-private-marker"));
+    assert!(
+        !second_provider_body.contains("alpha-session-private-marker"),
+        "session A history leaked into session B provider request"
+    );
+    let (status, first_history) = request(
+        "GET",
+        &format!("/v1/sessions/{session_id}"),
+        Some(token),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    assert!(first_history.contains("alpha-session-private-marker"));
+    assert!(!first_history.contains("beta-session-private-marker"));
+    let (status, second_history) = request(
+        "GET",
+        &format!("/v1/sessions/{second_session_id}"),
+        Some(token),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    assert!(second_history.contains("beta-session-private-marker"));
+    assert!(!second_history.contains("alpha-session-private-marker"));
     let (status, stateless) = request(
         "POST",
         "/v1/turn",
