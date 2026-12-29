@@ -2778,6 +2778,14 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     stateless_client.write_all(&body)?;
     stateless_client.flush()?;
     provider_waiting_rx.recv_timeout(std::time::Duration::from_secs(3))?;
+    let (status, duplicate) = request(
+        "POST",
+        &format!("/v1/turns/{request_id}"),
+        Some(token),
+        Some(&serde_json::json!({"text":"duplicate request ID"})),
+    )?;
+    assert_eq!(status, 409);
+    assert!(duplicate.contains("\"code\":\"request_busy\""));
     let (status, cancelled) = request(
         "POST",
         &format!("/v1/turns/{request_id}/cancel"),
