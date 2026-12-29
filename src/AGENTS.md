@@ -8,7 +8,7 @@ Native Caffeine-cli runtime, developed alongside the retained Python A0 Lite beh
 
 - `lib.rs` exposes Rust runtime modules. The Cargo package is `caffeine-cli`, library crate `caffeine_cli`, executable `caffeine`.
 - `runtime.rs` owns shared snapshot loading, selected-provider validation, the system prompt, typed runtime errors, and the shared turn entry point.
-- `api.rs` owns the loopback-only authenticated HTTP API, cryptographically random bearer tokens, bounded HTTP requests, strict HTTP/1.x framing (rejecting duplicate headers and transfer encoding), 32 concurrent connection workers, session endpoints, and request cancellation when a turn client disconnects.
+- `api.rs` owns the loopback-only authenticated HTTP API, cryptographically random bearer tokens, bounded HTTP requests, strict HTTP/1.x framing (rejecting duplicate headers and transfer encoding), 32 concurrent connection workers, session endpoints, request cancellation when a turn client disconnects, and signal-driven graceful shutdown that joins active workers.
 - `ops.rs` owns trust/info/init/cleanup/tips/sessions and plugin listing/switch/inspect operations.
 - `context.rs` owns context token limits, message-size estimation, reports, and chat compaction through the shared runtime.
 - `convert.rs` owns bounded Python plugin inspection, hook/capability inventory, and manual-review conversion reports.
