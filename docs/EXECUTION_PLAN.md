@@ -161,7 +161,7 @@ Benchmark artifacts are reproducible and show the measured before/after resource
 
 ### Tasks
 
-- [~] Ship checksummed Linux binary and DEB; install side-by-side with A0 Lite. Draft checksums and Linux runtime smoke passed; DEB install/removal and clean-host upgrade/rollback remain.
+- [~] Ship checksummed Linux binary and DEB; install side-by-side with A0 Lite. Draft checksums and Linux runtime smoke passed. The DEB payload was extracted and executed, and rootless `dpkg --root` install/removal passed in a temporary root using the host dependency inventory; elevated clean-host install and upgrade/rollback remain.
 - [~] Build and smoke-test Windows and macOS binary assets with checksums, SBOM, provenance, concise release notes, and the `v<semver>.<commit-hash>` tag convention. Cross-builds and executable-format checks passed for Windows and both macOS architectures. Target-native smoke tests, SBOM, provenance, signing/notarization and clean-host checks remain open.
 - [ ] Publish only assets that passed target-specific smoke and CLI/API contract checks; omit `caffeine-amortyx` from all general releases.
 - [ ] Add GUI only as a client of the shared runtime; avoid duplicating agent logic.
