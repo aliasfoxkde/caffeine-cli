@@ -706,7 +706,11 @@ fn error_status(code: &str) -> u16 {
         "not_found" | "chat_not_found" => 404,
         "method_not_allowed" => 405,
         "cancelled" => 408,
-        "session_busy" | "session_not_running" | "request_busy" | "request_not_running" => 409,
+        "session_busy"
+        | "session_not_running"
+        | "chat_busy"
+        | "request_busy"
+        | "request_not_running" => 409,
         "provider_retryable" => 503,
         _ => 500,
     }
@@ -792,11 +796,11 @@ fn run_session_turn(
     tools: bool,
     cancel: &crate::cancel::Token,
 ) -> Result<Value, RuntimeError> {
+    let _active_turn = ActiveSessionTurn::register(&state.active_sessions, id, cancel.clone())?;
     let mut chat = Chat::open(&state.paths.state_home, id).map_err(chat_error)?;
     let mut snapshot = load_snapshot(&state.cwd, None)?;
     crate::config::merge(&mut snapshot.settings, &chat.settings);
     let runtime = Runtime::from_snapshot(snapshot, &state.cwd)?;
-    let _active_turn = ActiveSessionTurn::register(&state.active_sessions, id, cancel.clone())?;
     let mut full = String::new();
     let mut events = Vec::new();
     let result = runtime.turn(&mut chat.messages, text, tools, cancel, |event| {
