@@ -51,6 +51,33 @@ show_models() {
     fi
 }
 
+probe_models() {
+    backend=$1
+    url=$(backend_url "$backend")
+    if catalog=$(curl --connect-timeout 3 --max-time 8 --max-filesize 4194304 --fail --silent --show-error "$url/v1/models" 2>/dev/null); then
+        :
+    else
+        curl_status=$?
+        case $curl_status in
+            6) error_code=backend_dns_failure; error_message='could not resolve backend host' ;;
+            7) error_code=backend_unreachable; error_message='could not connect to backend' ;;
+            28) error_code=backend_timeout; error_message='backend request timed out' ;;
+            22) error_code=backend_http_error; error_message='backend rejected the model catalog request' ;;
+            *) error_code=backend_unavailable; error_message="model catalog request failed (curl exit $curl_status)" ;;
+        esac
+        jq -cn --arg backend "$backend" --arg code "$error_code" --arg message "$error_message" \
+            '{backend:$backend,ok:false,error:{code:$code,message:$message}}'
+        return 1
+    fi
+    if ! printf '%s' "$catalog" | jq -e '(.data | type) == "array" and (.data | length) <= 256' >/dev/null 2>&1; then
+        jq -cn --arg backend "$backend" \
+            '{backend:$backend,ok:false,error:{code:"invalid_model_catalog",message:"backend returned an invalid or oversized model catalog"}}'
+        return 1
+    fi
+    jq -cn --arg backend "$backend" --argjson catalog "$catalog" \
+        '{backend:$backend,ok:true,catalog:$catalog}'
+}
+
 save_selection() {
     backend=$1
     model=$2
@@ -116,20 +143,30 @@ case $command_name in
             esac
         done
         if [ "$backend" = all ]; then
+            results='[]'
+            failed=false
+            for name in fedora t5500; do
+                if result=$(probe_models "$name"); then
+                    :
+                else
+                    failed=true
+                fi
+                results=$(jq -cn --argjson results "$results" --argjson result "$result" '$results + [$result]')
+            done
             if [ "$json" = true ]; then
-                printf '{"backends":['
-                first=true
-                for name in fedora t5500; do
-                    [ "$first" = true ] || printf ','
-                    show_models "$name" true
-                    first=false
-                done
-                printf ']}\n'
+                jq -n --argjson backends "$results" '{backends:$backends}'
             else
-                show_models fedora
-                printf '\n'
-                show_models t5500
+                printf '%s\n' "$results" | jq -r '
+                    .[] |
+                    if .ok then
+                        "\(.backend):", "ID\tAVAILABLE\tSERVED\tLOADED\tDESCRIPTION",
+                        (.catalog.data[] | [.id, (.available // false), (.served // false), (.loaded // false), (.description // "")] | @tsv)
+                    else
+                        "\(.backend): ERROR[\(.error.code)] \(.error.message)"
+                    end
+                '
             fi
+            [ "$failed" = false ] || exit 2
         else
             show_models "$backend" "$json"
         fi
