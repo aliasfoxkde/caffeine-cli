@@ -8,6 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 const HEADER_LIMIT: usize = 16 * 1024;
@@ -47,6 +48,56 @@ impl ConnectionPermit {
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct DisconnectWatcher {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl DisconnectWatcher {
+    fn start(stream: &TcpStream, cancel: crate::cancel::Token) -> io::Result<Self> {
+        let probe = stream.try_clone()?;
+        probe.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("caffeine-api-disconnect".to_owned())
+            .spawn(move || {
+                let mut byte = [0u8; 1];
+                while !worker_stop.load(Ordering::Acquire) {
+                    match probe.peek(&mut byte) {
+                        Ok(0) => {
+                            cancel.request();
+                            break;
+                        }
+                        Ok(_) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => {
+                            cancel.request();
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for DisconnectWatcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -192,7 +243,28 @@ fn handle_connection(mut stream: TcpStream, state: &ApiState) {
         );
         return;
     }
-    let (status, response) = route(&request, state);
+    let cancel = crate::cancel::Token::new();
+    let watches_disconnect = request.method == "POST"
+        && (request.path == "/v1/turn"
+            || (request.path.starts_with("/v1/sessions/") && request.path.ends_with("/turns")));
+    let _watcher = if watches_disconnect {
+        match DisconnectWatcher::start(&stream, cancel.clone()) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                eprintln!("API cancellation monitor could not start: {error}");
+                let _ = send_error(
+                    &mut stream,
+                    503,
+                    "cancellation_unavailable",
+                    "could not monitor API client connection",
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let (status, response) = route(&request, state, &cancel);
     let _ = send_json(&mut stream, status, &response);
 }
 
@@ -362,7 +434,7 @@ fn send_error(stream: &mut TcpStream, status: u16, code: &str, message: &str) ->
     )
 }
 
-fn route(request: &Request, state: &ApiState) -> (u16, Value) {
+fn route(request: &Request, state: &ApiState, cancel: &crate::cancel::Token) -> (u16, Value) {
     let parts: Vec<&str> = request.path.trim_matches('/').split('/').collect();
     match (request.method.as_str(), parts.as_slice()) {
         ("GET", ["v1", "status"]) => (200, crate::commands::status_value()),
@@ -374,7 +446,7 @@ fn route(request: &Request, state: &ApiState) -> (u16, Value) {
         ("POST", ["v1", "turn"]) => match parse_turn_body(&request.body, state.allow_tools) {
             Ok((text, tools)) => runtime_response(|| {
                 let runtime = Runtime::load(&state.cwd, None)?;
-                run_stateless_turn(&runtime, &text, tools)
+                run_stateless_turn(&runtime, &text, tools, cancel)
             }),
             Err(error) => (error_status(error.code), error_value(&error)),
         },
@@ -403,7 +475,9 @@ fn route(request: &Request, state: &ApiState) -> (u16, Value) {
         }),
         ("POST", ["v1", "sessions", id, "turns"]) => {
             match parse_turn_body(&request.body, state.allow_tools) {
-                Ok((text, tools)) => runtime_response(|| run_session_turn(state, id, &text, tools)),
+                Ok((text, tools)) => {
+                    runtime_response(|| run_session_turn(state, id, &text, tools, cancel))
+                }
                 Err(error) => (error_status(error.code), error_value(&error)),
             }
         }
@@ -482,12 +556,16 @@ fn parse_turn_body(body: &[u8], allow_tools: bool) -> Result<(String, bool), Run
     Ok((text.to_owned(), tools))
 }
 
-fn run_stateless_turn(runtime: &Runtime, text: &str, tools: bool) -> Result<Value, RuntimeError> {
+fn run_stateless_turn(
+    runtime: &Runtime,
+    text: &str,
+    tools: bool,
+    cancel: &crate::cancel::Token,
+) -> Result<Value, RuntimeError> {
     let mut messages = Vec::new();
-    let cancel = crate::cancel::Token::new();
     let mut full = String::new();
     let mut events = Vec::new();
-    let result = runtime.turn(&mut messages, text, tools, &cancel, |event| {
+    let result = runtime.turn(&mut messages, text, tools, cancel, |event| {
         if let crate::agent::TurnEvent::TextDelta(chunk) = &event {
             full.push_str(chunk);
         }
@@ -507,15 +585,15 @@ fn run_session_turn(
     id: &str,
     text: &str,
     tools: bool,
+    cancel: &crate::cancel::Token,
 ) -> Result<Value, RuntimeError> {
     let mut chat = Chat::open(&state.paths.state_home, id).map_err(chat_error)?;
     let mut snapshot = load_snapshot(&state.cwd, None)?;
     crate::config::merge(&mut snapshot.settings, &chat.settings);
     let runtime = Runtime::from_snapshot(snapshot, &state.cwd)?;
-    let cancel = crate::cancel::Token::new();
     let mut full = String::new();
     let mut events = Vec::new();
-    let result = runtime.turn(&mut chat.messages, text, tools, &cancel, |event| {
+    let result = runtime.turn(&mut chat.messages, text, tools, cancel, |event| {
         if let crate::agent::TurnEvent::TextDelta(chunk) = &event {
             full.push_str(chunk);
         }
@@ -591,6 +669,42 @@ mod tests {
         assert_eq!(first.len(), 64);
         assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn disconnect_watcher_cancels_a_closed_client_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let client = TcpStream::connect(listener.local_addr().expect("listener address"))
+            .expect("loopback connection");
+        let (server, _) = listener.accept().expect("accepted connection");
+        let cancel = crate::cancel::Token::new();
+        let watcher =
+            DisconnectWatcher::start(&server, cancel.clone()).expect("disconnect watcher starts");
+        drop(client);
+
+        for _ in 0..50 {
+            if cancel.requested() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cancel.requested(), "client close should cancel the request");
+        drop(watcher);
+    }
+
+    #[test]
+    fn disconnect_watcher_keeps_an_open_client_request_active() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let client = TcpStream::connect(listener.local_addr().expect("listener address"))
+            .expect("loopback connection");
+        let (server, _) = listener.accept().expect("accepted connection");
+        let cancel = crate::cancel::Token::new();
+        let watcher =
+            DisconnectWatcher::start(&server, cancel.clone()).expect("disconnect watcher starts");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!cancel.requested());
+        drop(watcher);
+        drop(client);
     }
 
     #[test]

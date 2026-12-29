@@ -33,10 +33,10 @@ Rust profiles must run through backend-fixed. If local resource admission blocks
 | Priority | Work | Acceptance evidence |
 |---|---|---|
 | P0 | Finish v0.1.2 release verification and publication. | Linux smoke and all asset checksums passed; Windows/macOS native smoke and DEB install/removal remain. Publish the inspected draft after immutable releases are restored. |
-| P0 | Finish proof for new CLI/API/ACP/command paths. | CI covers auth, persistence, cancellation, parser framing bounds, and errors. Remaining API disconnect/shutdown and concurrent-client behavior needs explicit coverage and operator smoke tests. |
+| P0 | Finish proof for new CLI/API/ACP/command paths. | CI covers auth, persistence, cancellation, parser framing bounds, errors, and API socket-disconnect detection. End-to-end API cancellation during provider/tool work, shutdown, and concurrent-client behavior still need explicit coverage and operator smoke tests. |
 | P1 | Close parity for each of the 35 Python command rows. | Every retained command has differential tests for args, stdout/stderr, exit code, errors and state; each retirement has a tested replacement or documented AI/safety rationale. |
 | P1 | Complete config and persistence parity. | Differential fixtures cover precedence, malformed files, environment, symlinks, locking, permissions, interrupted writes, and recovered chat state. |
-| P1 | Harden API/ACP operations. | API concurrency and request limits, session isolation, cancellation/disconnect behavior, stdio purity, and shutdown are tested. API request-scoped cancellation and client-disconnect behavior remain unverified. |
+| P1 | Harden API/ACP operations. | API request-scoped turn cancellation is linked to client disconnect and covered by loopback watcher tests. API concurrency, session isolation, cancellation during real provider/tool work, stdio purity, and shutdown still need explicit coverage and operator smoke tests. |
 | P1 | Finish extension safety. | Declarative rules load deterministically; executable plugins stay disabled until approvals, capability broker, OS isolation and resource limits are implemented and tested. |
 | P1 | Finish stack routing. | Amortyx/OpenCodifier routes have typed selection/failure outcomes and fixture coverage; no silent provider switch. |
 | P2 | Prove performance and reliability. | Reproducible same-task campaign reports task success, latency distributions, RSS, CPU, binary size, and provider wait separately. |
