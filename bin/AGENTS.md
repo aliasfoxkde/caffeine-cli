@@ -11,7 +11,7 @@ Own small command wrappers installed beside the native Caffeine binary.
 
 ## Local Contracts
 
-- Keep wrappers thin and bound model catalog, prompt, response, and timeout sizes.
+- Keep wrappers thin and bound model catalog, prompt (64 KiB measured as UTF-8 bytes), response, and timeout sizes.
 - The Amortyx wrapper defaults to Fedora `192.168.0.202:8082` and T5500 `192.168.0.203:8082`; endpoint environment overrides support isolated tests and machine changes.
 - Never route through the base `caffeine` executable. Do not silently switch hosts or models after a request failure.
 - Persist only the chosen backend and model in a private atomic selection file. Do not store credentials or expose provider reasoning.
