@@ -3043,7 +3043,7 @@ fn api_server_exits_cleanly_on_sigint_and_sigterm() -> Result<(), Box<dyn std::e
 #[test]
 fn api_connection_limit_recovers_after_clients_disconnect() -> Result<(), Box<dyn std::error::Error>>
 {
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpStream;
     use std::process::Stdio;
     use std::time::Duration;
@@ -3089,9 +3089,8 @@ fn api_connection_limit_recovers_after_clients_disconnect() -> Result<(), Box<dy
 
     let mut overflow = TcpStream::connect(address)?;
     overflow.set_read_timeout(Some(Duration::from_secs(2)))?;
-    let mut response_bytes = [0u8; 512];
-    let response_len = overflow.read(&mut response_bytes)?;
-    let response = String::from_utf8_lossy(&response_bytes[..response_len]);
+    let mut response = String::new();
+    BufReader::new(overflow).read_line(&mut response)?;
     assert!(
         response.starts_with("HTTP/1.1 503 "),
         "the 33rd active connection should be rejected, got {response:?}"
@@ -3104,9 +3103,8 @@ fn api_connection_limit_recovers_after_clients_disconnect() -> Result<(), Box<dy
     recovered.write_all(
         b"GET /v1/status HTTP/1.1\r\nHost: recovered\r\nAuthorization: Bearer test-api-token-0123456789\r\nConnection: close\r\n\r\n",
     )?;
-    let mut response_bytes = [0u8; 512];
-    let response_len = recovered.read(&mut response_bytes)?;
-    let response = String::from_utf8_lossy(&response_bytes[..response_len]);
+    let mut response = String::new();
+    BufReader::new(recovered).read_line(&mut response)?;
     assert!(
         response.starts_with("HTTP/1.1 200 "),
         "API did not recover after clients disconnected: {response:?}"
