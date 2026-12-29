@@ -3089,8 +3089,6 @@ fn api_connection_limit_recovers_after_clients_disconnect() -> Result<(), Box<dy
 
     let mut overflow = TcpStream::connect(address)?;
     overflow.set_read_timeout(Some(Duration::from_secs(2)))?;
-    overflow
-        .write_all(b"GET /v1/status HTTP/1.1\r\nHost: overflow\r\nConnection: close\r\n\r\n")?;
     let mut response_bytes = [0u8; 512];
     let response_len = overflow.read(&mut response_bytes)?;
     let response = String::from_utf8_lossy(&response_bytes[..response_len]);
