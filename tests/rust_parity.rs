@@ -2534,6 +2534,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
             "api answer",
             "isolated answer",
             "stateless answer",
+            "wait for stateless cancellation",
             "wait for cancellation",
         ] {
             let (mut stream, _) = listener.accept()?;
@@ -2574,7 +2575,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
             provider_bodies_tx
                 .send(bytes[body_start..body_start + length].to_vec())
                 .map_err(std::io::Error::other)?;
-            if answer == "wait for cancellation" {
+            if answer.starts_with("wait for ") {
                 provider_waiting_tx
                     .send(())
                     .expect("test receiver remains open");
@@ -2585,7 +2586,10 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
                         "provider request stayed open after cancellation",
                     ));
                 }
-                return Ok(());
+                if answer == "wait for cancellation" {
+                    return Ok(());
+                }
+                continue;
             }
             let response = format!(
                 "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: [DONE]\n\n"
@@ -2747,12 +2751,13 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     assert!(!second_history.contains("alpha-session-private-marker"));
     let (status, stateless) = request(
         "POST",
-        "/v1/turn",
+        "/v1/turns/stateless-success-1",
         Some(token),
         Some(&serde_json::json!({"text":"one shot"})),
     )?;
     assert_eq!(status, 200);
     assert!(stateless.contains("\"text\":\"stateless answer\""));
+    assert!(stateless.contains("\"id\":\"stateless-success-1\""));
     let (status, denied) = request(
         "POST",
         "/v1/turn",
@@ -2761,6 +2766,41 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     )?;
     assert_eq!(status, 403);
     assert!(denied.contains("\"code\":\"tool_execution_disabled\""));
+
+    let request_id = "stateless-cancel-check";
+    let body = serde_json::to_vec(&serde_json::json!({"text":"cancel stateless turn"}))?;
+    let mut stateless_client = TcpStream::connect(&address)?;
+    write!(
+        stateless_client,
+        "POST /v1/turns/{request_id} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    stateless_client.write_all(&body)?;
+    stateless_client.flush()?;
+    provider_waiting_rx.recv_timeout(std::time::Duration::from_secs(3))?;
+    let (status, cancelled) = request(
+        "POST",
+        &format!("/v1/turns/{request_id}/cancel"),
+        Some(token),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    assert!(cancelled.contains("\"cancel_requested\":true"));
+    let mut response = Vec::new();
+    stateless_client.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    stateless_client.read_to_end(&mut response)?;
+    let response = String::from_utf8(response)?;
+    assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+    assert!(response.contains("\"code\":\"cancelled\""));
+    let (status, idle_cancel) = request(
+        "POST",
+        &format!("/v1/turns/{request_id}/cancel"),
+        Some(token),
+        None,
+    )?;
+    assert_eq!(status, 409);
+    assert!(idle_cancel.contains("\"code\":\"request_not_running\""));
+
     let (status, cancel_session) = request("POST", "/v1/sessions", Some(token), None)?;
     assert_eq!(status, 200);
     let cancel_id = json_string_field(&cancel_session, "id").ok_or("missing cancel session id")?;

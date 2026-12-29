@@ -22,6 +22,7 @@ struct ApiState {
     paths: crate::paths::Paths,
     connections: Arc<AtomicUsize>,
     active_sessions: Mutex<HashMap<String, crate::cancel::Token>>,
+    active_stateless: Mutex<HashMap<String, crate::cancel::Token>>,
 }
 
 struct ActiveSessionTurn<'a> {
@@ -55,6 +56,43 @@ impl<'a> ActiveSessionTurn<'a> {
 impl Drop for ActiveSessionTurn<'_> {
     fn drop(&mut self) {
         self.active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+struct ActiveStatelessTurn<'a> {
+    active: &'a Mutex<HashMap<String, crate::cancel::Token>>,
+    id: String,
+}
+
+impl<'a> ActiveStatelessTurn<'a> {
+    fn register(
+        active: &'a Mutex<HashMap<String, crate::cancel::Token>>,
+        id: &str,
+        cancel: crate::cancel::Token,
+    ) -> Result<Self, RuntimeError> {
+        let mut turns = active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if turns.contains_key(id) {
+            return Err(RuntimeError::new(
+                "request_busy",
+                "request ID already has an active turn",
+            ));
+        }
+        turns.insert(id.to_owned(), cancel);
+        Ok(Self {
+            active,
+            id: id.to_owned(),
+        })
+    }
+}
+
+impl Drop for ActiveStatelessTurn<'_> {
+    fn drop(&mut self) {
+        self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
@@ -217,6 +255,7 @@ pub fn run(port: u16, allow_tools: bool) -> ExitCode {
         paths,
         connections: Arc::new(AtomicUsize::new(0)),
         active_sessions: Mutex::new(HashMap::new()),
+        active_stateless: Mutex::new(HashMap::new()),
     });
     let mut workers = Vec::<JoinHandle<()>>::new();
     while !crate::cancel::requested() {
@@ -312,6 +351,7 @@ fn handle_connection(mut stream: TcpStream, state: &ApiState) {
     let cancel = crate::cancel::Token::new();
     let watches_disconnect = request.method == "POST"
         && (request.path == "/v1/turn"
+            || (request.path.starts_with("/v1/turns/") && !request.path.ends_with("/cancel"))
             || (request.path.starts_with("/v1/sessions/") && request.path.ends_with("/turns")));
     let _watcher = if watches_disconnect {
         match DisconnectWatcher::start(&stream, cancel.clone()) {
@@ -517,6 +557,69 @@ fn route(request: &Request, state: &ApiState, cancel: &crate::cancel::Token) -> 
             }),
             Err(error) => (error_status(error.code), error_value(&error)),
         },
+        ("POST", ["v1", "turns", id]) => {
+            if !valid_request_id(id) {
+                return (
+                    400,
+                    error_value(&RuntimeError::new(
+                        "invalid_arguments",
+                        "request ID must be 1-128 ASCII letters, digits, hyphens, or underscores",
+                    )),
+                );
+            }
+            match parse_turn_body(&request.body, state.allow_tools) {
+                Ok((text, tools)) => {
+                    let active = match ActiveStatelessTurn::register(
+                        &state.active_stateless,
+                        id,
+                        cancel.clone(),
+                    ) {
+                        Ok(active) => active,
+                        Err(error) => return (error_status(error.code), error_value(&error)),
+                    };
+                    let (status, mut response) = runtime_response(|| {
+                        let runtime = Runtime::load(&state.cwd, None)?;
+                        run_stateless_turn(&runtime, &text, tools, cancel)
+                    });
+                    drop(active);
+                    if status == 200
+                        && let Some(object) = response.as_object_mut()
+                    {
+                        object.insert("id".to_owned(), Value::String((*id).to_owned()));
+                    }
+                    (status, response)
+                }
+                Err(error) => (error_status(error.code), error_value(&error)),
+            }
+        }
+        ("POST", ["v1", "turns", id, "cancel"]) => {
+            if !valid_request_id(id) {
+                return (
+                    400,
+                    error_value(&RuntimeError::new(
+                        "invalid_arguments",
+                        "invalid request ID",
+                    )),
+                );
+            }
+            let active = state
+                .active_stateless
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match active.get(*id) {
+                Some(turn) => {
+                    turn.request();
+                    (200, json!({"id":id,"cancel_requested":true}))
+                }
+                None => (
+                    409,
+                    error_value(&RuntimeError::new(
+                        "request_not_running",
+                        "request ID has no active stateless turn",
+                    )),
+                ),
+            }
+        }
         ("GET", ["v1", "sessions"]) => runtime_response(|| {
             let chats = crate::chat_store::list_chats(&state.paths.state_home)
                 .map_err(|message| RuntimeError::new("chat_list_error", message))?;
@@ -567,7 +670,14 @@ fn route(request: &Request, state: &ApiState, cancel: &crate::cancel::Token) -> 
                 ),
             }
         }
-        (_, ["v1", "status" | "models" | "turn" | "sessions", ..]) => (
+        (
+            _,
+            [
+                "v1",
+                "status" | "models" | "turn" | "turns" | "sessions",
+                ..,
+            ],
+        ) => (
             405,
             error_value(&RuntimeError::new(
                 "method_not_allowed",
@@ -596,10 +706,18 @@ fn error_status(code: &str) -> u16 {
         "not_found" | "chat_not_found" => 404,
         "method_not_allowed" => 405,
         "cancelled" => 408,
-        "session_busy" | "session_not_running" => 409,
+        "session_busy" | "session_not_running" | "request_busy" | "request_not_running" => 409,
         "provider_retryable" => 503,
         _ => 500,
     }
+}
+
+fn valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn error_value(error: &RuntimeError) -> Value {
@@ -782,6 +900,54 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn stateless_cancellation_is_scoped_by_request_id_and_registration_is_released() {
+        let registry = Mutex::new(HashMap::new());
+        let request_a = crate::cancel::Token::new();
+        let request_b = crate::cancel::Token::new();
+        let guard_a = ActiveStatelessTurn::register(&registry, "request-a", request_a.clone())
+            .expect("first request registers");
+        let guard_b = ActiveStatelessTurn::register(&registry, "request-b", request_b.clone())
+            .expect("different request registers independently");
+        let duplicate =
+            ActiveStatelessTurn::register(&registry, "request-a", crate::cancel::Token::new())
+                .err()
+                .expect("duplicate request IDs are rejected");
+        assert_eq!(duplicate.code, "request_busy");
+        registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("request-a")
+            .expect("request A remains registered")
+            .request();
+        assert!(request_a.requested());
+        assert!(!request_b.requested());
+        drop(guard_a);
+        assert!(
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get("request-b")
+                .is_some()
+        );
+        drop(guard_b);
+        assert!(
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stateless_request_ids_are_bounded_and_path_safe() {
+        assert!(valid_request_id("job_01-A"));
+        assert!(!valid_request_id(""));
+        assert!(!valid_request_id("../escape"));
+        assert!(!valid_request_id("space id"));
+        assert!(!valid_request_id(&"x".repeat(129)));
     }
 
     #[test]
