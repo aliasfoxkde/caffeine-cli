@@ -2824,6 +2824,14 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     provider_waiting_rx
         .recv_timeout(std::time::Duration::from_secs(3))
         .map_err(|error| format!("provider did not receive the cancellable turn: {error}"))?;
+    let (status, duplicate_session_turn) = request(
+        "POST",
+        &format!("/v1/sessions/{cancel_id}/turns"),
+        Some(token),
+        Some(&serde_json::json!({"text":"duplicate session turn"})),
+    )?;
+    assert_eq!(status, 409);
+    assert!(duplicate_session_turn.contains("\"code\":\"session_busy\""));
     drop(client);
     let mut cancelled_session = None;
     for _ in 0..60 {
