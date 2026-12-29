@@ -3087,7 +3087,7 @@ fn api_connection_limit_recovers_after_clients_disconnect() -> Result<(), Box<dy
     }
     std::thread::sleep(Duration::from_millis(250));
 
-    let mut overflow = TcpStream::connect(address)?;
+    let overflow = TcpStream::connect(address)?;
     overflow.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut response = String::new();
     BufReader::new(overflow).read_line(&mut response)?;
