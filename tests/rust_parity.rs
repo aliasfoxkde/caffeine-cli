@@ -2877,7 +2877,7 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
     let request = |method: &str,
                    path: &str,
                    body: Option<&serde_json::Value>|
-     -> Result<(u16, serde_json::Value), Box<dyn std::error::Error>> {
+     -> Result<(u16, String), Box<dyn std::error::Error>> {
         let mut stream = TcpStream::connect(&address)?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         let body = body
@@ -2892,7 +2892,13 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
         stream.write_all(&body)?;
         stream.flush()?;
         let mut response = Vec::new();
-        stream.take(1024 * 1024).read_to_end(&mut response)?;
+        const RESPONSE_LIMIT: usize = 1024 * 1024;
+        stream
+            .take((RESPONSE_LIMIT + 1) as u64)
+            .read_to_end(&mut response)?;
+        if response.len() > RESPONSE_LIMIT {
+            return Err("API test response exceeded the 1 MiB limit".into());
+        }
         let split = response
             .windows(4)
             .position(|part| part == b"\r\n\r\n")
@@ -2904,12 +2910,20 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
             .ok_or("missing API response status")?;
-        Ok((status, serde_json::from_slice(&response[split + 4..])?))
+        Ok((status, String::from_utf8(response[split + 4..].to_vec())?))
     };
     let (status, created) = request("POST", "/v1/sessions", None)?;
     assert_eq!(status, 200);
-    let session_id = created["session"]["id"]
-        .as_str()
+    let session_id = created
+        .split_once("\"id\":\"")
+        .and_then(|(_, rest)| rest.split_once('"').map(|(id, _)| id))
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
         .ok_or("missing session id")?;
     let body = serde_json::to_vec(&serde_json::json!({"text":"run the long tool","tools":true}))?;
     let mut client = TcpStream::connect(&address)?;
