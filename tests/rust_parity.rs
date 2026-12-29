@@ -1650,6 +1650,10 @@ fn native_config_commands_persist_atomically_and_redact_secrets()
             .current_dir(&home.0)
             .env("HOME", &home.0)
             .env("CAFFEINE_HOME", &state)
+            .env(
+                "CAFFEINE_INSTALL_ROOT",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
+            )
             .env_remove("A0LITE_HOME")
             .output()
     };
@@ -1657,7 +1661,9 @@ fn native_config_commands_persist_atomically_and_redact_secrets()
     let set = run(&["config", "set", "/providers/fixture/key", &secret])?;
     assert!(
         set.status.success(),
-        "{}",
+        "status={:?}, stdout={}, stderr={}",
+        set.status,
+        String::from_utf8_lossy(&set.stdout),
         String::from_utf8_lossy(&set.stderr)
     );
     assert_eq!(
@@ -1776,6 +1782,10 @@ fn config_env_uses_stdin_and_never_prints_secret_values() -> Result<(), Box<dyn 
             .current_dir(&home.0)
             .env("HOME", &home.0)
             .env("CAFFEINE_HOME", &state)
+            .env(
+                "CAFFEINE_INSTALL_ROOT",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
+            )
             .env_remove("A0LITE_HOME")
             .output()
     };
@@ -3076,6 +3086,10 @@ fn context_and_compact_commands_manage_limits_and_history() -> Result<(), Box<dy
             .current_dir(&home.0)
             .env("HOME", &home.0)
             .env("CAFFEINE_HOME", &state)
+            .env(
+                "CAFFEINE_INSTALL_ROOT",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
+            )
             .env_remove("A0LITE_HOME")
             .output()
     };
