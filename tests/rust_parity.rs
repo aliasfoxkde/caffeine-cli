@@ -3413,6 +3413,15 @@ fn acp_stdio_initializes_resumes_and_streams_a_turn() -> Result<(), Box<dyn std:
     assert_eq!(unknown["error"]["code"], -32601);
 
     drop(child.stdin.take());
+    let mut trailing_stdout = String::new();
+    stdout.read_to_string(&mut trailing_stdout)?;
+    for line in trailing_stdout.lines() {
+        let message: serde_json::Value = serde_json::from_str(line)?;
+        assert_eq!(
+            message["jsonrpc"], "2.0",
+            "ACP stdout must contain JSON-RPC only"
+        );
+    }
     let status = child.wait()?;
     assert!(status.success(), "acp exited with {status}");
     provider.join().expect("provider fixture panicked")?;
