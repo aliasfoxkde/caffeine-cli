@@ -2518,9 +2518,9 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
             "providers":{"fixture":{"url":endpoint,"key":"fixture-token","models":{"model-1":{"body":{}}}}}
         }))?,
     )?;
+    let (provider_waiting_tx, provider_waiting_rx) = std::sync::mpsc::channel();
     let provider = std::thread::spawn(move || -> std::io::Result<()> {
-        let mut answers = ["api answer", "stateless answer"].into_iter();
-        for answer in answers.by_ref() {
+        for answer in ["api answer", "stateless answer", "wait for cancellation"] {
             let (mut stream, _) = listener.accept()?;
             let mut bytes = Vec::new();
             let mut chunk = [0u8; 2048];
@@ -2555,6 +2555,19 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
                     break;
                 }
                 bytes.extend_from_slice(&chunk[..count]);
+            }
+            if answer == "wait for cancellation" {
+                provider_waiting_tx
+                    .send(())
+                    .expect("test receiver remains open");
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+                let mut byte = [0u8; 1];
+                if stream.read(&mut byte)? != 0 {
+                    return Err(std::io::Error::other(
+                        "provider request stayed open after cancellation",
+                    ));
+                }
+                return Ok(());
             }
             let response = format!(
                 "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{answer}\"}}}}]}}\n\ndata: [DONE]\n\n"
@@ -2684,6 +2697,36 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     )?;
     assert_eq!(status, 403);
     assert!(denied.contains("\"code\":\"tool_execution_disabled\""));
+    let (status, cancel_session) = request("POST", "/v1/sessions", Some(token), None)?;
+    assert_eq!(status, 200);
+    let cancel_id = json_string_field(&cancel_session, "id").ok_or("missing cancel session id")?;
+    let body = serde_json::to_vec(&serde_json::json!({"text":"cancel this request"}))?;
+    let mut client = TcpStream::connect(&address)?;
+    write!(
+        client,
+        "POST /v1/sessions/{cancel_id}/turns HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    client.write_all(&body)?;
+    client.flush()?;
+    provider_waiting_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .map_err(|error| format!("provider did not receive the cancellable turn: {error}"))?;
+    drop(client);
+    let mut cancelled_session = None;
+    for _ in 0..60 {
+        if let Ok((200, body)) = request(
+            "GET",
+            &format!("/v1/sessions/{cancel_id}"),
+            Some(token),
+            None,
+        ) {
+            cancelled_session = Some(body);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
     let (status, removed) = request(
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -2696,6 +2739,10 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     child.kill()?;
     let _ = child.wait();
     provider.join().expect("provider fixture panicked")?;
+    let cancelled_session =
+        cancelled_session.ok_or("API session stayed locked after disconnect")?;
+    let cancelled_session: serde_json::Value = serde_json::from_str(&cancelled_session)?;
+    assert_eq!(cancelled_session["messages"].as_array().unwrap().len(), 2);
     Ok(())
 }
 
