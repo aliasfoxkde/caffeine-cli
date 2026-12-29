@@ -3041,6 +3041,78 @@ fn api_server_exits_cleanly_on_sigint_and_sigterm() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn api_connection_limit_recovers_after_clients_disconnect() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    const CONNECTION_LIMIT: usize = 32;
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-api-capacity-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    std::fs::create_dir_all(&home.0)?;
+    let child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .args(["serve", "--port", "0"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", home.0.join("state"))
+        .env("CAFFEINE_API_TOKEN", "test-api-token-0123456789")
+        .env_remove("A0LITE_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut child = KillOnDrop(child);
+    let stdout = child.0.stdout.take().expect("server stdout is piped");
+    let mut lines = BufReader::new(stdout);
+    let mut startup = String::new();
+    lines.read_line(&mut startup)?;
+    let address = startup
+        .trim()
+        .strip_prefix("Caffeine API: http://")
+        .ok_or_else(|| format!("unexpected startup line: {startup:?}"))?;
+
+    let mut held = Vec::with_capacity(CONNECTION_LIMIT);
+    for _ in 0..CONNECTION_LIMIT {
+        let mut stream = TcpStream::connect(address)?;
+        stream.write_all(b"GET /v1/status HTTP/1.1\r\nHost: hold")?;
+        held.push(stream);
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    let overflow = TcpStream::connect(address)?;
+    overflow.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut response = String::new();
+    BufReader::new(overflow).read_line(&mut response)?;
+    assert!(
+        response.starts_with("HTTP/1.1 503 "),
+        "the 33rd active connection should be rejected, got {response:?}"
+    );
+
+    drop(held);
+    std::thread::sleep(Duration::from_millis(150));
+    let mut recovered = TcpStream::connect(address)?;
+    recovered.set_read_timeout(Some(Duration::from_secs(2)))?;
+    recovered.write_all(
+        b"GET /v1/status HTTP/1.1\r\nHost: recovered\r\nAuthorization: Bearer test-api-token-0123456789\r\nConnection: close\r\n\r\n",
+    )?;
+    let mut response = String::new();
+    BufReader::new(recovered).read_line(&mut response)?;
+    assert!(
+        response.starts_with("HTTP/1.1 200 "),
+        "API did not recover after clients disconnected: {response:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn acp_stdio_initializes_resumes_and_streams_a_turn() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
