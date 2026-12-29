@@ -272,23 +272,31 @@ impl Provider {
                 overrides.insert(key.clone(), value.clone());
             }
         }
-        let request = client()?
-            .post(format!("{}/chat/completions", self.url))
-            .headers(self.resolved_headers(environment)?)
-            .json(&body)
-            .send();
-        let response = cancelable(request, cancellation)
-            .await?
-            .map_err(|_| unavailable(format!("{} request failed", self.name)))?;
-        let response = checked(self, response, environment, cancellation).await?;
-        self.consume_events(
-            response,
-            environment,
-            cancellation,
-            &mut on_text,
-            &mut on_tool_call,
-        )
-        .await
+        let stream_client = client()?;
+        let result = async {
+            let request = stream_client
+                .post(format!("{}/chat/completions", self.url))
+                .headers(self.resolved_headers(environment)?)
+                .json(&body)
+                .send();
+            let response = cancelable(request, cancellation)
+                .await?
+                .map_err(|_| unavailable(format!("{} request failed", self.name)))?;
+            let response = checked(self, response, environment, cancellation).await?;
+            self.consume_events(
+                response,
+                environment,
+                cancellation,
+                &mut on_text,
+                &mut on_tool_call,
+            )
+            .await
+        }
+        .await;
+        if matches!(&result, Err(error) if error.kind == FailureKind::Cancelled) {
+            tokio::task::yield_now().await;
+        }
+        result
     }
 
     async fn consume_events<F, C>(
@@ -732,9 +740,14 @@ mod tests {
         (format!("http://{address}/v1"), worker)
     }
 
-    fn stalled_stream() -> (String, thread::JoinHandle<()>) {
+    fn stalled_stream() -> (
+        String,
+        std::sync::mpsc::Receiver<()>,
+        thread::JoinHandle<Result<(), String>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let (headers_tx, headers_rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
@@ -742,7 +755,7 @@ mod tests {
             loop {
                 let count = stream.read(&mut chunk).unwrap();
                 if count == 0 {
-                    return;
+                    return Err("provider closed before streaming response headers".to_owned());
                 }
                 request.extend_from_slice(&chunk[..count]);
                 let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
@@ -762,9 +775,17 @@ mod tests {
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 )
                 .unwrap();
-            thread::sleep(Duration::from_secs(1));
+            headers_tx.send(()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            match stream.read(&mut chunk) {
+                Ok(0) => Ok(()),
+                Err(error) => Err(format!("provider peer read failed: {error}")),
+                Ok(count) => Err(format!("provider peer received {count} unexpected bytes")),
+            }
         });
-        (format!("http://{address}/v1"), worker)
+        (format!("http://{address}/v1"), headers_rx, worker)
     }
 
     fn provider(url: String) -> Provider {
@@ -904,10 +925,11 @@ mod tests {
 
     #[test]
     fn cancellation_interrupts_a_stalled_provider_stream() {
-        let (url, worker) = stalled_stream();
+        let (url, headers_rx, worker) = stalled_stream();
         let cancellation = CancellationToken::new();
         let signal = cancellation.clone();
         let canceller = thread::spawn(move || {
+            headers_rx.recv().unwrap();
             thread::sleep(Duration::from_millis(100));
             signal.cancel();
         });
@@ -926,6 +948,10 @@ mod tests {
         assert_eq!(error.kind, FailureKind::Cancelled);
         assert!(started.elapsed() < Duration::from_millis(500));
         canceller.join().unwrap();
-        worker.join().unwrap();
+        let peer_close = worker.join().unwrap();
+        assert!(
+            peer_close.is_ok(),
+            "provider peer did not close after cancellation: {peer_close:?}"
+        );
     }
 }
