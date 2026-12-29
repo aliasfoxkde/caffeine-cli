@@ -163,7 +163,7 @@ case $command_name in
         fi
         [ "$#" -gt 0 ] || fail usage 'ask requires a prompt'
         prompt=$*
-        prompt_length=$(printf '%s' "$prompt" | jq -Rs 'length')
+        prompt_length=$(printf '%s' "$prompt" | jq -Rs 'utf8bytelength')
         [ "$prompt_length" -le 65536 ] || fail input_too_large 'prompt exceeds 64 KiB'
         load_selection
         url=$(backend_url "$selected_backend")

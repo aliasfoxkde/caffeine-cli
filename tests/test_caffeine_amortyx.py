@@ -130,6 +130,12 @@ class CaffeineAmortyxWrapperTests(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertEqual((self.home / "state" / "selection.json").stat().st_mode & 0o777, 0o600)
 
+    def test_ask_rejects_prompts_over_64_kib_in_utf8_bytes(self):
+        result = self.run_wrapper("ask", "é" * 32769)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Error[input_too_large]", result.stderr)
+        self.assertFalse(self.marker.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
