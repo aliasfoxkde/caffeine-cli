@@ -18,6 +18,22 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/v1/status":
+            body = json.dumps(
+                {
+                    "service": "fixture-router",
+                    "asleep": False,
+                    "auto_load": True,
+                    "loaded": True,
+                    "loading": False,
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path != "/v1/models":
             self.send_error(404)
             return
@@ -28,6 +44,7 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "id": "fixture-model",
                         "available": True,
+                        "servable": False,
                         "served": True,
                         "loaded": True,
                         "description": "loopback fixture",
@@ -120,6 +137,23 @@ class CaffeineAmortyxWrapperTests(unittest.TestCase):
         selected = self.run_wrapper("select", "fedora", "fixture-model")
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertIn("Selected fixture-model on fedora", selected.stdout)
+
+        status = self.run_wrapper("status", "--json")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        status_json = json.loads(status.stdout)
+        self.assertEqual(status_json["service"]["name"], "fixture-router")
+        self.assertTrue(status_json["service"]["auto_load"])
+        self.assertTrue(status_json["service"]["loaded"])
+        self.assertFalse(status_json["model_state"]["servable"])
+        self.assertTrue(status_json["model_state"]["served"])
+        self.assertTrue(status_json["model_state"]["loaded"])
+
+        text_status = self.run_wrapper("status")
+        self.assertEqual(text_status.returncode, 0, text_status.stderr)
+        self.assertIn("service=fixture-router", text_status.stdout)
+        self.assertIn("service_asleep=false", text_status.stdout)
+        self.assertIn("model_servable=false", text_status.stdout)
+        self.assertIn("model_served=true", text_status.stdout)
 
         result = self.run_wrapper("ask", "--json", "Reply OK")
         self.assertEqual(result.returncode, 0, result.stderr)
