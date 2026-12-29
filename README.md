@@ -65,7 +65,7 @@ Use the backend-fixed Harness profiles `a0lite-rust-fmt`, `a0lite-rust-tests`, `
 
 ## Measured smoke path
 
-On Linux x86_64, the `pipe --check` comparison matched Python stdout, stderr and exit status across 11 interleaved runs. A separate 31-run `help` startup comparison of the staged v0.1.3 binary measured Rust at 1.940 ms median / 2.283 ms p95 and 444 KiB median sampled RSS; Python measured 155.765 ms / 167.047 ms and 27,968 KiB. The `help` output differs, so that comparison is not parity evidence. Both measurements cover short no-model commands, not agent-task performance; the 1 ms RSS sampler can miss short-lived peaks. See [full measurements](tests/benchmarks/REPORT.md).
+On Linux x86_64, the staged v0.1.4 `help` startup comparison measured Rust at 1.942 ms median / 2.691 ms p95 and 476 KiB median sampled RSS; Python measured 205.140 ms / 256.888 ms and 27,968 KiB across 31 interleaved runs. Rust was 105.6× faster at the median on this no-model command. Output differs, so this is not parity evidence; the 1 ms RSS sampler can miss short-lived peaks. A 31-run `pipe --check` comparison matched Python stdout, stderr, and exit status in every run; Rust measured 1.784 ms median / 2.986 ms p95 and 440 KiB median sampled RSS versus Python's 119.432 ms / 137.436 ms and 27,884 KiB. One live Fedora inference completed in 0.872 s and one explicit terminal-tool turn in 1.319 s; an isolated API status smoke returned 401 unauthenticated and 200 authenticated. The single agent timings include model wait and are not benchmarks. See [full measurements](tests/benchmarks/REPORT.md).
 
 ## Project map
 

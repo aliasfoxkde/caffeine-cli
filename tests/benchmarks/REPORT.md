@@ -1,15 +1,17 @@
 # A0 Lite 0.10.0 vs Pi 1.10.0
 
-## Caffeine v0.1.3 startup comparison
+## Caffeine v0.1.4 startup comparison
 
-On 28 December 2026, we ran 31 interleaved `help` invocations per runtime on this Linux x86-64 host using `tests/benchmarks/runtime.py`, the same working directory, isolated homes, and a 1 ms process-tree RSS sampling interval. Both runtimes exited successfully on every run and produced stable output within each runtime. Their output hashes differ, so these results measure startup and dispatch only; they do not establish CLI output parity. The Rust candidate was the downloaded Linux binary from the staged v0.1.3 draft (`SHA256 5eff5d8552ce8ffd3a16fae08ae9715f55a99ffa2f5f2159905c96a92b4087ad`).
+On 29 December 2026, we ran 31 interleaved `help` invocations per runtime on this Linux x86-64 host using `tests/benchmarks/runtime.py`, the same working directory, isolated homes, and a 1 ms process-tree RSS sampling interval. Both runtimes exited successfully on every run and produced stable output within each runtime. Their output hashes differ, so these results measure startup and dispatch only; they do not establish CLI output parity. The Rust candidate was the locally installed staged v0.1.4 draft binary (`SHA256 7550cbfcc3c7f669ddff3ce9bd7e3d070ac30ba13c9f4b5593cb5aeb439794e0`). Raw runs remain outside the checkout at `/tmp/caffeine-v0.1.4-draft-runtime-1ms.json`.
 
 | Runtime | Median elapsed | p95 elapsed | Median sampled process-tree RSS |
 |---|---:|---:|---:|
-| Python A0 Lite | 155.765 ms | 167.047 ms | 27,968 KiB |
-| Rust Caffeine 0.1.3 staged draft | 1.940 ms | 2.283 ms | 444 KiB |
+| Python A0 Lite | 205.140 ms | 256.888 ms | 27,968 KiB |
+| Rust Caffeine 0.1.4 staged draft | 1.942 ms | 2.691 ms | 476 KiB |
 
-Rust startup measured 80× lower median latency and 98.4% lower median sampled RSS for this command. The maximum sampled Rust process-tree RSS was 1,072 KiB; the 1 ms sampler can miss brief peaks, and process-tree RSS sums shared pages rather than reporting PSS. This is not an agent-turn or task-quality result. Raw JSON remains outside the checkout at `/tmp/caffeine-v0.1.3-draft-runtime-1ms.json`.
+Rust startup measured 105.6× lower median latency, 95.5× lower p95 latency, and 98.3% lower median sampled RSS for this command. The maximum sampled Rust process-tree RSS was 988 KiB; the 1 ms sampler can miss brief peaks, and process-tree RSS sums shared pages rather than reporting PSS. This is not an agent-turn or task-quality result.
+
+The installed v0.1.4 binary also passed a live one-shot inference against the configured Fedora provider (`caffeine ask`, 0.872 s wall time) and a terminal-tool turn with explicit `--tools` grant (1.319 s wall time). An isolated loopback API smoke returned 401 without a bearer token and 200 for authenticated `/v1/status`. The separate machine-local Amortyx wrapper fetched Fedora's catalog, saved `fedora Lite` to temporary state, and returned `AMORTYX_OK` in 0.647 s; T5500 independently reported `backend_timeout`. These are single smoke observations, not latency benchmarks; inference/tool timings include local provider/model wait and do not isolate runtime overhead.
 
 The v0.1.2 draft was measured separately on 28 December 2026: Python median/p95 167.630/193.901 ms and median sampled RSS 27,904 KiB; Rust median/p95 1.710/2.423 ms and 464 KiB. That artifact had a different build hash. Raw JSON remains at `/tmp/caffeine-v0.1.2-draft-runtime-1ms.json`.
 
@@ -17,16 +19,16 @@ The v0.1.2 draft was measured separately on 28 December 2026: Python median/p95 
 
 We ran this comparison on 12 December 2026. We maintain A0 Lite and wrote the tasks. This small benchmark measures correctness and token use on completed runs.
 
-## Linux binary smoke comparison
+## Caffeine v0.1.4 Linux pipe check
 
-On 18 December 2026, we compared `pipe --check` on Linux 6.12.107, Python 3.13.5, from `/var/tmp` with isolated homes, using the current official Rust release. Python ran the retained reference entry point from the checkout; Rust ran the installed release binary. All 11 interleaved runs matched stdout and stderr hashes, byte counts, and exit status. This command does not start an agent turn.
+On 29 December 2026, we compared `pipe --check` on Linux 6.12.107 and Python 3.13.5 from `/var/tmp` with isolated homes. Python ran the retained reference entry point by absolute path; Rust ran the installed v0.1.4 draft binary. All 31 interleaved runs matched stdout and stderr hashes, byte counts, and exit status. This command does not start an agent turn. Raw runs remain outside the checkout at `/tmp/caffeine-v0.1.4-pipe-runtime-5ms.json`.
 
 | Runtime | Median elapsed | p95 elapsed | Median sampled process-tree RSS | Executable |
 |---|---:|---:|---:|---:|
-| Python reference | 159.286 ms | 168.809 ms | 29,616 KiB | Python 3.13.5 interpreter |
-| Rust candidate | 2.062 ms | 2.682 ms | 364 KiB | 3,053,808-byte stripped Linux x86_64 binary |
+| Python A0 Lite | 119.432 ms | 137.436 ms | 27,884 KiB | Python 3.13.5 interpreter |
+| Rust Caffeine 0.1.4 | 1.784 ms | 2.986 ms | 440 KiB | 3,977,152-byte Linux x86_64 binary |
 
-The Rust smoke path was 77× faster at the median and used 81× less median sampled RSS. These figures apply only to this health command, not agent turns, routing, model latency, or task quality. The 5 ms sampler can miss short-lived Rust startup peaks; RSS sums shared pages and is not PSS. `ldd` showed system `libc` and `libgcc`; Rust dependencies are linked into the single executable. Raw runs: `/var/tmp/caffeine-linux-pipe-after-model-probe-valid.json`.
+The Rust smoke path was 66.9× faster at the median, 46.0× faster at p95, and used 98.4% less median sampled RSS. These figures apply only to this health command, not agent turns, routing, model latency, or task quality. The 5 ms sampler can miss short-lived Rust startup peaks; RSS sums shared pages and is not PSS. `ldd` showed system `libc` and `libgcc`; Rust dependencies are linked into the single executable.
 
 ## Rust migration checkpoint: pipe health command
 
