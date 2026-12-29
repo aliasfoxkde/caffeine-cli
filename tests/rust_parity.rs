@@ -2761,9 +2761,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
 }
 
 #[cfg(unix)]
-#[test]
-fn api_disconnect_terminates_tool_process_and_releases_session()
--> Result<(), Box<dyn std::error::Error>> {
+fn run_api_tool_cancellation(cancel_through_api: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::Stdio;
@@ -2925,6 +2923,10 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
         .ok_or("missing session id")?;
+    let (status, not_running) =
+        request("POST", &format!("/v1/sessions/{session_id}/cancel"), None)?;
+    assert_eq!(status, 409);
+    assert!(not_running.contains("\"session_not_running\""));
     let body = serde_json::to_vec(&serde_json::json!({"text":"run the long tool","tools":true}))?;
     let mut client = TcpStream::connect(&address)?;
     write!(
@@ -2939,7 +2941,14 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
         std::thread::sleep(Duration::from_millis(10));
     }
     let tool_started = shell_pid.exists() && child_pid.exists();
-    drop(client);
+    if cancel_through_api {
+        let (status, cancelled) =
+            request("POST", &format!("/v1/sessions/{session_id}/cancel"), None)?;
+        assert_eq!(status, 200);
+        assert!(cancelled.contains("\"cancel_requested\":true"));
+    } else {
+        client.shutdown(std::net::Shutdown::Both)?;
+    }
 
     let mut unlocked = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -2966,6 +2975,7 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
                     && !status.trim().starts_with('Z')
             })
     });
+    drop(client);
     drop(child);
     provider.join().expect("provider fixture panicked")?;
 
@@ -2975,11 +2985,25 @@ fn api_disconnect_terminates_tool_process_and_releases_session()
     );
     assert!(
         unlocked,
-        "API session stayed locked after client disconnect"
+        "API session stayed locked after turn cancellation"
     );
     assert_eq!(pids.len(), 2, "tool PID files were not written");
-    assert!(!alive, "API disconnect left a tool process running");
+    assert!(!alive, "API turn cancellation left a tool process running");
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn api_disconnect_terminates_tool_process_and_releases_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_api_tool_cancellation(false)
+}
+
+#[cfg(unix)]
+#[test]
+fn api_cancel_endpoint_terminates_tool_and_releases_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    run_api_tool_cancellation(true)
 }
 
 #[cfg(unix)]

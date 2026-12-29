@@ -11,6 +11,7 @@ Contract tests for the Python reference and the Rust parity boundary. Python mod
 - The Windows CI job runs the platform-specific drive-anchor contract for mirrored personal config paths.
 - `tests/test_caffeine_amortyx.py` validates the standalone local router wrapper against loopback model, status, and chat endpoints, including independent partial catalog results, the 64 KiB UTF-8 prompt limit, and its separation from `caffeine`.
 - API parity fixtures cover a client disconnect during a stalled provider request and during an enabled terminal tool call. They verify session unlock; the tool-call fixture also verifies termination of the shell and its child process. Provider-socket teardown is covered separately by the provider unit fixture.
+- Authenticated API session cancellation returns a stable conflict when idle, then cancels an active tool turn, terminates its process tree, and releases the session lock.
 - Unix API lifecycle parity sends SIGINT and SIGTERM to isolated server subprocesses and verifies each server exits successfully.
 - API capacity coverage holds 32 incomplete loopback requests open, verifies the next connection receives 503, then verifies the server accepts an authenticated request after those clients disconnect.
 - Set `HOME` to the temporary home when testing shared skills so `~/.agents/skills` stays isolated.

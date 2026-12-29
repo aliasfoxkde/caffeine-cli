@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -21,6 +21,44 @@ struct ApiState {
     cwd: std::path::PathBuf,
     paths: crate::paths::Paths,
     connections: Arc<AtomicUsize>,
+    active_sessions: Mutex<HashMap<String, crate::cancel::Token>>,
+}
+
+struct ActiveSessionTurn<'a> {
+    active_sessions: &'a Mutex<HashMap<String, crate::cancel::Token>>,
+    id: String,
+}
+
+impl<'a> ActiveSessionTurn<'a> {
+    fn register(
+        active_sessions: &'a Mutex<HashMap<String, crate::cancel::Token>>,
+        id: &str,
+        cancel: crate::cancel::Token,
+    ) -> Result<Self, RuntimeError> {
+        let mut active = active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.contains_key(id) {
+            return Err(RuntimeError::new(
+                "session_busy",
+                "session already has an active turn",
+            ));
+        }
+        active.insert(id.to_owned(), cancel);
+        Ok(Self {
+            active_sessions,
+            id: id.to_owned(),
+        })
+    }
+}
+
+impl Drop for ActiveSessionTurn<'_> {
+    fn drop(&mut self) {
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 struct ConnectionPermit(Arc<AtomicUsize>);
@@ -178,6 +216,7 @@ pub fn run(port: u16, allow_tools: bool) -> ExitCode {
         cwd,
         paths,
         connections: Arc::new(AtomicUsize::new(0)),
+        active_sessions: Mutex::new(HashMap::new()),
     });
     let mut workers = Vec::<JoinHandle<()>>::new();
     while !crate::cancel::requested() {
@@ -433,6 +472,7 @@ fn send_json(stream: &mut TcpStream, status: u16, value: &Value) -> io::Result<(
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        409 => "Conflict",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -508,6 +548,25 @@ fn route(request: &Request, state: &ApiState, cancel: &crate::cancel::Token) -> 
                 Err(error) => (error_status(error.code), error_value(&error)),
             }
         }
+        ("POST", ["v1", "sessions", id, "cancel"]) => {
+            let active = state
+                .active_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match active.get(*id) {
+                Some(turn) => {
+                    turn.request();
+                    (200, json!({"id":id,"cancel_requested":true}))
+                }
+                None => (
+                    409,
+                    error_value(&RuntimeError::new(
+                        "session_not_running",
+                        "session has no active turn to cancel",
+                    )),
+                ),
+            }
+        }
         (_, ["v1", "status" | "models" | "turn" | "sessions", ..]) => (
             405,
             error_value(&RuntimeError::new(
@@ -537,6 +596,7 @@ fn error_status(code: &str) -> u16 {
         "not_found" | "chat_not_found" => 404,
         "method_not_allowed" => 405,
         "cancelled" => 408,
+        "session_busy" | "session_not_running" => 409,
         "provider_retryable" => 503,
         _ => 500,
     }
@@ -618,6 +678,7 @@ fn run_session_turn(
     let mut snapshot = load_snapshot(&state.cwd, None)?;
     crate::config::merge(&mut snapshot.settings, &chat.settings);
     let runtime = Runtime::from_snapshot(snapshot, &state.cwd)?;
+    let _active_turn = ActiveSessionTurn::register(&state.active_sessions, id, cancel.clone())?;
     let mut full = String::new();
     let mut events = Vec::new();
     let result = runtime.turn(&mut chat.messages, text, tools, cancel, |event| {
