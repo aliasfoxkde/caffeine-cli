@@ -2804,6 +2804,10 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     let response = String::from_utf8(response)?;
     assert!(response.starts_with("HTTP/1.1 408"), "{response}");
     assert!(response.contains("\"code\":\"cancelled\""));
+    assert_eq!(
+        provider_closed_rx.recv_timeout(std::time::Duration::from_secs(3))?,
+        "wait for stateless cancellation"
+    );
     let (status, idle_cancel) = request(
         "POST",
         &format!("/v1/turns/{request_id}/cancel"),
