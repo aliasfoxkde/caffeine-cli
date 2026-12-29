@@ -62,16 +62,22 @@ jobs:
             exit 1
           fi
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        if: matrix.id != 'macos-x86_64'
         with:
           toolchain: stable
           target: ${{ matrix.target }}
+      - name: Install stable macOS Rust targets
+        if: matrix.id == 'macos-x86_64'
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add --toolchain stable x86_64-apple-darwin aarch64-apple-darwin
       - name: Build release binary
         shell: bash
         run: |
-          cargo build --workspace --release --locked --target "${{ matrix.target }}"
+          cargo +stable build --workspace --release --locked --target "${{ matrix.target }}"
           if [[ "${{ matrix.id }}" == "macos-x86_64" ]]; then
-            rustup target add aarch64-apple-darwin
-            cargo build --workspace --release --locked --target aarch64-apple-darwin
+            cargo +stable build --workspace --release --locked --target aarch64-apple-darwin
           fi
       - name: Package binary and Debian package
         shell: bash
