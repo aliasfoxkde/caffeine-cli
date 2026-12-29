@@ -147,7 +147,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-          notes="Caffeine-cli ${version}. Native Rust CLI includes provider/model selection, stateless and persistent agent turns, config and session operations, explicit opt-in local tools, MCP stdio, authenticated loopback HTTP API with client-disconnect cancellation, and ACP stdio. Assets: Linux x86_64 binary and Debian package, Windows x86_64 executable, macOS Intel and Apple Silicon binaries, plus SHA-256 checksums. The setup-specific caffeine-amortyx wrapper is not included. Exact Python behavioral parity, executable plugin loading, remote API access, and platform signing/notarization remain incomplete. See README.md and SECURITY.md for setup and security boundaries."
+          notes="Caffeine-cli ${version}. Native Rust CLI includes provider/model selection, stateless and persistent agent turns, config and session operations, explicit opt-in local tools, MCP stdio, authenticated loopback HTTP API with session and stateless turn cancellation, and ACP stdio. Assets: Linux x86_64 binary and Debian package, Windows x86_64 executable, macOS Intel and Apple Silicon binaries, plus SHA-256 checksums. The setup-specific caffeine-amortyx wrapper is not included. Exact Python behavioral parity, executable plugin loading, remote API access, and platform signing/notarization remain incomplete. See README.md and SECURITY.md for setup and security boundaries."
           gh release create "$RELEASE_TAG" dist/* \
             --title "$RELEASE_TAG" \
             --notes "$notes" \
