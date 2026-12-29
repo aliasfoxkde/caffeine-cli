@@ -738,6 +738,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn active_session_cancellation_is_scoped_and_registration_is_released() {
+        let registry = Mutex::new(HashMap::new());
+        let session_a = crate::cancel::Token::new();
+        let session_b = crate::cancel::Token::new();
+        let guard_a = ActiveSessionTurn::register(&registry, "session-a", session_a.clone())
+            .expect("first turn registers");
+        let guard_b = ActiveSessionTurn::register(&registry, "session-b", session_b.clone())
+            .expect("second session registers independently");
+        let duplicate = match ActiveSessionTurn::register(
+            &registry,
+            "session-a",
+            crate::cancel::Token::new(),
+        ) {
+            Ok(guard) => {
+                drop(guard);
+                panic!("same session cannot register a second active turn");
+            }
+            Err(error) => error,
+        };
+        assert_eq!(duplicate.code, "session_busy");
+
+        registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("session-a")
+            .expect("session A remains registered")
+            .request();
+        assert!(session_a.requested());
+        assert!(!session_b.requested());
+
+        drop(guard_a);
+        let active = registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!active.contains_key("session-a"));
+        assert!(active.contains_key("session-b"));
+        drop(active);
+        drop(guard_b);
+        assert!(
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn connection_permits_are_bounded_and_released() {
         let active = Arc::new(AtomicUsize::new(0));
         let permits: Vec<_> = (0..MAX_CONNECTIONS)

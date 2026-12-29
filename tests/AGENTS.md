@@ -13,6 +13,7 @@ Contract tests for the Python reference and the Rust parity boundary. Python mod
 - API parity fixtures cover a client disconnect during a stalled provider request and during an enabled terminal tool call. They verify session unlock; the tool-call fixture also verifies termination of the shell and its child process. Provider-socket teardown is covered separately by the provider unit fixture.
 - Authenticated API session cancellation returns a stable conflict when idle, then cancels an active tool turn, terminates its process tree, and releases the session lock.
 - API session isolation sends a private marker in session A, then verifies session B's provider request and stored messages contain no marker from A.
+- API cancellation registry unit coverage verifies different session IDs stay isolated, duplicate active turns are rejected, and completed turns unregister.
 - Unix API lifecycle parity sends SIGINT and SIGTERM to isolated server subprocesses and verifies each server exits successfully.
 - API capacity coverage holds 32 incomplete loopback requests open, verifies the next connection receives 503, then verifies the server accepts an authenticated request after those clients disconnect.
 - Set `HOME` to the temporary home when testing shared skills so `~/.agents/skills` stays isolated.
