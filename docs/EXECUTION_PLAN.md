@@ -13,8 +13,8 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 - MCP stdio supports 2026-07-28 stateless discovery/request envelopes and the 2025-11-25 initialize handshake, with bounded status/model/prompt tools and no shell access. `notifications/cancelled` stops in-flight ask/model calls and suppresses their response. The authenticated loopback local API and ACP stdio transport are implemented. All 35 Python command names are mapped to native implementations or documented retirements in [COMMAND_PARITY.json](COMMAND_PARITY.json); external session routing and executable plugins remain retired/disabled. Global JSON config inspection, personal-layer writes, and bounded redacted personal `.env` management through stdin are implemented. Local CLI cancellation, consistent failed-turn history, chat metadata, provider/model/params/reasoning/cwd/title/context/compact/goal controls, ops commands, and executable-relative resource lookup are implemented.
 - The command/API/ACP work merged through PR #45 as `5e65557e30aa6657fb46a0833d9ed4fde8ce2b49`. Rust checks, Python 3.12/3.13, Windows path contracts, CodeQL, and dependency review passed. One transient Python 3.12 ACP test failed once, then passed on rerun and in the complete local suite. These checks verify the merged commit's CI gates, not full Python behavioral parity or production readiness.
 - Phase 1 is merged in `db366ed`; phase 2 create/resume and chat management are merged in `7f6c739` and `863f741`. The `native-chat-locking` branch adds exclusive per-chat process locks; local Harness validation passed 35 library and 14 process/parity tests plus format, Clippy, and release build.
-- The Linux v0.1.2 release binary passed local version/help/status/pipe/MCP/ACP smoke checks and is installed at `~/.local/share/caffeine-cli/releases/v0.1.2.5e65557e30aa6657fb46a0833d9ed4fde8ce2b49/caffeine`; `~/.local/bin/caffeine` points to it. `caffeine-v0.1.1` preserves the prior Rust install. Python `a0lite` and its state were not replaced.
-- Tag `v0.1.2.5e65557e30aa6657fb46a0833d9ed4fde8ce2b49` triggered release run `52214718082`. Linux and Windows build jobs passed; GitHub canceled the Intel and Apple Silicon macOS attempts after 15-minute queue limits, so asset staging was skipped. PR #50 tests `macos-26-intel`, builds both macOS targets, and adds exact-tag workflow dispatch for retries. The final checksum manifest and package install/rollback checks remain pending. See [QUALITY_PLAN.md](QUALITY_PLAN.md) for measured facts and remaining gates.
+- The staged v0.1.2 Linux release binary passed version, pipe, status, MCP, ACP and authenticated API smoke checks. It is installed at `~/.local/share/caffeine-cli/releases/v0.1.2.5e65557e30aa6657fb46a0833d9ed4fde8ce2b49-draft-verified/caffeine`; `~/.local/bin/caffeine` points to it. `caffeine-v0.1.2-previous` preserves the prior build and `caffeine-v0.1.1` remains available. Python `a0lite` and its state were not replaced.
+- Tag `v0.1.2.5e65557e30aa6657fb46a0833d9ed4fde8ce2b49` was built by exact-tag workflow run `52440165702`. Linux, Windows and both macOS target builds passed; the six-asset draft was staged and every checksum verified. Linux runtime smoke passed and the DEB payload matches the standalone binary. Windows/macOS native smoke, DEB install/removal, SBOM, provenance, signing/notarization and publication remain open. Publication waits on immutable releases being restored. See [QUALITY_PLAN.md](QUALITY_PLAN.md) for measured facts and remaining gates.
 
 ## Phase 0 — Land the verified baseline
 
@@ -23,8 +23,8 @@ One Rust runtime serves the native CLI, local API, MCP, ACP, and later GUI clien
 - [x] Confirm PR #18 still targets the intended base and its head matches the reviewed source.
 - [x] Require green Rust, Python 3.12/3.13, CodeQL, dependency review, and workflow lint checks.
 - [x] Merge the security/release baseline; preserve the current public release and installed Python command.
-- [x] Build the v0.1.1 draft and verify Linux binary, DEB, Windows, macOS cross-compile formats, and checksums; keep it unpublished until immutable-release settings and final smoke checks are complete.
-- [x] Verify installed `caffeine` uses the new binary and the prior binary remains available as `caffeine-previous`; leave `a0lite` and its state untouched.
+- [x] Build and verify the v0.1.2 draft's Linux binary, DEB, Windows and macOS cross-build formats, and checksums; leave it unpublished until immutable-release settings and remaining release gates are complete.
+- [x] Verify installed `caffeine` uses the staged v0.1.2 binary and the previous Rust builds remain available under separate aliases; leave `a0lite` and its state untouched.
 
 ### Exit gate
 
@@ -161,8 +161,8 @@ Benchmark artifacts are reproducible and show the measured before/after resource
 
 ### Tasks
 
-- [~] Ship checksummed Linux binary and DEB; install side-by-side with A0 Lite. Binary smoke checks and side-by-side install passed; final release checksum verification and DEB install/removal test await workflow staging.
-- [~] Build and smoke-test Windows and macOS binary assets with checksums, SBOM, provenance, concise release notes, and the `v<semver>.<commit-hash>` tag convention. Windows cross-build passed; the Intel macOS 26 runner strategy and exact-tag retry path are under CI validation after two queue timeouts. Native platform smoke tests, SBOM, provenance, signing/notarization and clean-host checks remain open.
+- [~] Ship checksummed Linux binary and DEB; install side-by-side with A0 Lite. Draft checksums and Linux runtime smoke passed; DEB install/removal and clean-host upgrade/rollback remain.
+- [~] Build and smoke-test Windows and macOS binary assets with checksums, SBOM, provenance, concise release notes, and the `v<semver>.<commit-hash>` tag convention. Cross-builds and executable-format checks passed for Windows and both macOS architectures. Target-native smoke tests, SBOM, provenance, signing/notarization and clean-host checks remain open.
 - [ ] Publish only assets that passed target-specific smoke and CLI/API contract checks; omit `caffeine-amortyx` from all general releases.
 - [ ] Add GUI only as a client of the shared runtime; avoid duplicating agent logic.
 - [ ] Add browser/WASM, iOS, and Android as authenticated service clients with an explicit reduced capability matrix; do not imply local shell parity.

@@ -2,14 +2,14 @@
 
 ## Caffeine v0.1.2 startup comparison
 
-On 28 December 2026, we ran 31 interleaved `help` invocations per runtime on this Linux x86-64 host using `tests/benchmarks/runtime.py`, the same working directory, isolated homes, and a 1 ms process-tree RSS sampling interval. Both runtimes exited successfully on every run and produced stable output within each runtime. Their output hashes differ, so these results measure startup and dispatch only; they do not establish CLI output parity.
+On 29 December 2026, we ran 31 interleaved `help` invocations per runtime on this Linux x86-64 host using `tests/benchmarks/runtime.py`, the same working directory, isolated homes, and a 1 ms process-tree RSS sampling interval. Both runtimes exited successfully on every run and produced stable output within each runtime. Their output hashes differ, so these results measure startup and dispatch only; they do not establish CLI output parity. The Rust candidate was the downloaded Linux binary from the staged v0.1.2 draft (`SHA256 0a7e5c45fa123b21d35a2b676f6c01a44a1efb04f05305c81c979048e423327b`).
 
 | Runtime | Median elapsed | p95 elapsed | Median sampled process-tree RSS |
 |---|---:|---:|---:|
-| Python A0 Lite | 146.799 ms | 164.359 ms | 27,948 KiB |
-| Rust Caffeine 0.1.2 | 1.859 ms | 2.374 ms | 436 KiB |
+| Python A0 Lite | 167.630 ms | 193.901 ms | 27,904 KiB |
+| Rust Caffeine 0.1.2 staged draft | 1.710 ms | 2.423 ms | 464 KiB |
 
-Rust startup measured 79× lower median latency and 98.4% lower median sampled RSS for this command. The 1 ms sampler can still miss brief peaks, and process-tree RSS sums shared pages rather than reporting PSS. This is not an agent-turn or task-quality result. Raw JSON remains outside the checkout at `/tmp/caffeine-v0.1.2-runtime-1ms.json`.
+Rust startup measured 98× lower median latency and 98.3% lower median sampled RSS for this command. The 1 ms sampler can still miss brief peaks, and process-tree RSS sums shared pages rather than reporting PSS. This is not an agent-turn or task-quality result. Raw JSON remains outside the checkout at `/tmp/caffeine-v0.1.2-draft-runtime-1ms.json`.
 
 **A0 Lite used 40% fewer tokens than Pi** across 100 completed task and model pairs. Both agents passed all 100 graded tasks and all 40 checks for preserving data, protecting a private value and keeping services within scope.
 
