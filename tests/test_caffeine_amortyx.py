@@ -136,6 +136,18 @@ class CaffeineAmortyxWrapperTests(unittest.TestCase):
         self.assertIn("Error[input_too_large]", result.stderr)
         self.assertFalse(self.marker.exists())
 
+    def test_models_reports_each_backend_when_one_catalog_is_unavailable(self):
+        self.env["CAFFEINE_AMORTYX_FEDORA_URL"] = "http://127.0.0.1:1"
+        listed = self.run_wrapper("models", "--json")
+
+        self.assertEqual(listed.returncode, 2)
+        result = json.loads(listed.stdout)
+        self.assertEqual([item["backend"] for item in result["backends"]], ["fedora", "t5500"])
+        self.assertEqual(result["backends"][0]["error"]["code"], "backend_unreachable")
+        self.assertTrue(result["backends"][1]["ok"])
+        self.assertEqual(result["backends"][1]["catalog"]["data"][0]["id"], "fixture-model")
+        self.assertFalse(self.marker.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
