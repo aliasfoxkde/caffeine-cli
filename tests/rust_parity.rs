@@ -10,6 +10,15 @@ impl Drop for TempHome {
     }
 }
 
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn run_pair(args: &[&str]) -> Result<(Output, Output), Box<dyn std::error::Error>> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let home = TempHome(std::env::temp_dir().join(format!(
@@ -2587,7 +2596,12 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         .current_dir(&home.0)
         .env("HOME", &home.0)
         .env("CAFFEINE_HOME", &state_home)
+        .env(
+            "CAFFEINE_INSTALL_ROOT",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
+        )
         .env("CAFFEINE_API_TOKEN", token)
+        .env_remove("A0LITE_HOME")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2743,6 +2757,214 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         cancelled_session.ok_or("API session stayed locked after disconnect")?;
     let cancelled_session: serde_json::Value = serde_json::from_str(&cancelled_session)?;
     assert_eq!(cancelled_session["messages"].as_array().unwrap().len(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn api_disconnect_terminates_tool_process_and_releases_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let home = TempHome(std::env::temp_dir().join(format!(
+        "caffeine-api-tool-cancel-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )));
+    let state_home = home.0.join("native-state");
+    let global = state_home.join("config/.a0lite");
+    std::fs::create_dir_all(&global)?;
+    let provider_listener = TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}/v1", provider_listener.local_addr()?);
+    std::fs::write(
+        global.join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "provider":"fixture",
+            "model":"model-1",
+            "providers":{"fixture":{"url":endpoint,"key":"fixture-token"}}
+        }))?,
+    )?;
+
+    let shell_pid = home.0.join("shell.pid");
+    let child_pid = home.0.join("child.pid");
+    let command = format!(
+        "printf '%s' $$ > '{}'; sleep 30 & printf '%s' $! > '{}'; wait",
+        shell_pid.display(),
+        child_pid.display()
+    );
+    let arguments = serde_json::to_string(&serde_json::json!({"command":command}))?;
+    let call = serde_json::json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"cancel-tool-1","type":"function","function":{"name":"terminal","arguments":arguments}}]}}]});
+    let events = format!("data: {call}\n\ndata: [DONE]\n\n");
+    let provider = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = provider_listener.accept()?;
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 2048];
+        let body_start;
+        loop {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "provider request ended early",
+                ));
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                body_start = index + 4;
+                break;
+            }
+        }
+        let headers = String::from_utf8_lossy(&bytes[..body_start]).to_ascii_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        while bytes.len() < body_start + length {
+            let count = stream.read(&mut chunk)?;
+            if count == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "provider request body ended early",
+                ));
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+            events.len()
+        )?;
+        Ok(())
+    });
+
+    let token = "test-api-token-0123456789";
+    let child = Command::new(env!("CARGO_BIN_EXE_caffeine"))
+        .args(["serve", "--port", "0", "--allow-tools"])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("CAFFEINE_HOME", &state_home)
+        .env(
+            "CAFFEINE_INSTALL_ROOT",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("a0lite"),
+        )
+        .env("CAFFEINE_API_TOKEN", token)
+        .env_remove("A0LITE_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut child = KillOnDrop(child);
+    let stdout = child.0.stdout.take().expect("server stdout is piped");
+    let mut lines = BufReader::new(stdout);
+    let mut startup = String::new();
+    lines.read_line(&mut startup)?;
+    let address = startup
+        .trim()
+        .strip_prefix("Caffeine API: http://")
+        .ok_or_else(|| format!("unexpected startup line: {startup:?}"))?
+        .to_owned();
+    let request = |method: &str,
+                   path: &str,
+                   body: Option<&serde_json::Value>|
+     -> Result<(u16, serde_json::Value), Box<dyn std::error::Error>> {
+        let mut stream = TcpStream::connect(&address)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )?;
+        stream.write_all(&body)?;
+        stream.flush()?;
+        let mut response = Vec::new();
+        stream.take(1024 * 1024).read_to_end(&mut response)?;
+        let split = response
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .ok_or("malformed API response")?;
+        let head = String::from_utf8_lossy(&response[..split]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or("missing API response status")?;
+        Ok((status, serde_json::from_slice(&response[split + 4..])?))
+    };
+    let (status, created) = request("POST", "/v1/sessions", None)?;
+    assert_eq!(status, 200);
+    let session_id = created["session"]["id"]
+        .as_str()
+        .ok_or("missing session id")?;
+    let body = serde_json::to_vec(&serde_json::json!({"text":"run the long tool","tools":true}))?;
+    let mut client = TcpStream::connect(&address)?;
+    write!(
+        client,
+        "POST /v1/sessions/{session_id}/turns HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    client.write_all(&body)?;
+    client.flush()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !child_pid.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let tool_started = shell_pid.exists() && child_pid.exists();
+    drop(client);
+
+    let mut unlocked = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if let Ok((200, _)) = request("GET", &format!("/v1/sessions/{session_id}"), None) {
+            unlocked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pids = [shell_pid, child_pid]
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|pid| pid.parse::<u32>().ok())
+        .collect::<Vec<_>>();
+    let alive = pids.iter().any(|pid| {
+        Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|output| {
+                let status = String::from_utf8_lossy(&output.stdout);
+                output.status.success()
+                    && !status.trim().is_empty()
+                    && !status.trim().starts_with('Z')
+            })
+    });
+    drop(child);
+    provider.join().expect("provider fixture panicked")?;
+
+    assert!(
+        tool_started,
+        "API did not start the shell and child process"
+    );
+    assert!(
+        unlocked,
+        "API session stayed locked after client disconnect"
+    );
+    assert_eq!(pids.len(), 2, "tool PID files were not written");
+    assert!(!alive, "API disconnect left a tool process running");
     Ok(())
 }
 
