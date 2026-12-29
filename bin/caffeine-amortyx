@@ -110,7 +110,7 @@ caffeine-amortyx — direct Fedora/T5500 model client
 Usage:
   caffeine-amortyx models [fedora|t5500] [--json]
   caffeine-amortyx select <fedora|t5500> <model-id>
-  caffeine-amortyx status
+  caffeine-amortyx status [--json]
   caffeine-amortyx ask [--json] <prompt>
 
 The Fedora and T5500 URLs default to their local /v1 endpoints on port 8082.
@@ -185,11 +185,46 @@ case $command_name in
         ;;
     status)
         need_tools
+        json=false
+        if [ "${1:-}" = --json ]; then
+            json=true
+            shift
+        fi
+        [ "$#" -eq 0 ] || fail usage 'status accepts only --json'
         load_selection
         url=$(backend_url "$selected_backend")
         catalog=$(fetch_models "$selected_backend")
-        served=$(printf '%s\n' "$catalog" | jq --arg model "$selected_model" '[.data[] | select(.id == $model and (.served // false) == true)] | length')
-        printf 'backend=%s\nmodel=%s\nendpoint=%s/v1\nserved=%s\n' "$selected_backend" "$selected_model" "$url" "$served"
+        model_state=$(printf '%s\n' "$catalog" | jq -ce --arg model "$selected_model" '.data[] | select(.id == $model)') \
+            || fail model_not_found "$selected_model is no longer listed by $selected_backend; run caffeine-amortyx models $selected_backend"
+        health=$(curl --connect-timeout 3 --max-time 8 --max-filesize 4194304 --fail --silent --show-error "$url/v1/status" 2>/dev/null) \
+            || fail backend_status_unavailable "$selected_backend status unavailable at $url/v1/status"
+        printf '%s' "$health" | jq -e 'type == "object"' >/dev/null 2>&1 \
+            || fail invalid_backend_status "$selected_backend returned an invalid status document"
+        status=$(jq -cn --arg backend "$selected_backend" --arg model "$selected_model" --arg endpoint "$url/v1" \
+            --argjson health "$health" --argjson model_state "$model_state" '
+            {backend:$backend,model:$model,endpoint:$endpoint,
+             service:{name:($health.service // null),asleep:(if ($health|has("asleep")) then $health.asleep else null end),
+                      auto_load:(if ($health|has("auto_load")) then $health.auto_load else null end),
+                      loaded:(if ($health|has("loaded")) then $health.loaded else null end),
+                      loading:(if ($health|has("loading")) then $health.loading else null end)},
+             model_state:{available:(if ($model_state|has("available")) then $model_state.available else null end),
+                          servable:(if ($model_state|has("servable")) then $model_state.servable else null end),
+                          served:(if ($model_state|has("served")) then $model_state.served else null end),
+                          loaded:(if ($model_state|has("loaded")) then $model_state.loaded else null end),
+                          loadable:(if ($model_state|has("loadable")) then $model_state.loadable else null end)}}')
+        if [ "$json" = true ]; then
+            printf '%s\n' "$status" | jq .
+        else
+            printf '%s\n' "$status" | jq -r '
+                def known($value): if $value == null then "unknown" else ($value | tostring) end;
+                "backend=\(.backend)", "model=\(.model)", "endpoint=\(.endpoint)",
+                "service=\(.service.name // "unknown")", "service_asleep=\(known(.service.asleep))",
+                "auto_load=\(known(.service.auto_load))", "service_loaded=\(known(.service.loaded))",
+                "service_loading=\(known(.service.loading))", "model_available=\(known(.model_state.available))",
+                "model_servable=\(known(.model_state.servable))", "model_served=\(known(.model_state.served))",
+                "model_loaded=\(known(.model_state.loaded))", "model_loadable=\(known(.model_state.loadable))"
+            '
+        fi
         ;;
     ask)
         need_tools

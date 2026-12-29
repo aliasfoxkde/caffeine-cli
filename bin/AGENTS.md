@@ -8,6 +8,7 @@ Own small command wrappers installed beside the native Caffeine binary.
 
 - `caffeine-amortyx` is a standalone client for the local Fedora and T5500 model endpoints. It lists live `/v1/models` catalogs, saves an explicit backend/model selection, and sends direct chat-completion requests. It must not invoke the base `caffeine` CLI.
 - The combined `models` view probes Fedora and T5500 independently and reports each result; it returns exit 2 if either catalog is unavailable or invalid. Errors distinguish DNS, connection, timeout and HTTP failures. An explicit backend query reports only that backend's result.
+- `status [--json]` reads both `/v1/status` and the selected model's current catalog entry; report service health separately from model flags because catalog `served` does not prove whether a request can load and run the model.
 - `a0lite-amortyx` is the retained Python reference launcher; its implementation and credential behavior remain documented under `.a0lite/AGENTS.md`.
 
 ## Local Contracts
