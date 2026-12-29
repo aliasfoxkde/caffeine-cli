@@ -16,6 +16,7 @@ Contract tests for the Python reference and the Rust parity boundary. Python mod
 - A second API turn for an active session returns HTTP 409 `session_busy` before chat persistence is opened a second time.
 - API session isolation sends a private marker in session A, then verifies session B's provider request and stored messages contain no marker from A.
 - API cancellation registry unit coverage verifies different session IDs stay isolated, duplicate active turns are rejected, and completed turns unregister.
+- API integration cancellation coverage keeps a stalled session A provider request open while canceling concurrent session B, then verifies A remains independently cancelable.
 - ACP process coverage parses each stdout line as JSON-RPC, drains stdout after shutdown, and rejects any non-protocol output.
 - Unix API lifecycle parity sends SIGINT and SIGTERM to isolated server subprocesses and verifies each server exits successfully.
 - API capacity coverage holds 32 incomplete loopback requests open, verifies the next connection receives 503, then verifies the server accepts an authenticated request after those clients disconnect.

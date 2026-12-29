@@ -2528,6 +2528,7 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
         }))?,
     )?;
     let (provider_waiting_tx, provider_waiting_rx) = std::sync::mpsc::channel();
+    let (provider_closed_tx, provider_closed_rx) = std::sync::mpsc::channel();
     let (provider_bodies_tx, provider_bodies_rx) = std::sync::mpsc::channel();
     let provider = std::thread::spawn(move || -> std::io::Result<()> {
         for answer in [
@@ -2586,6 +2587,9 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
                         "provider request stayed open after cancellation",
                     ));
                 }
+                provider_closed_tx
+                    .send(answer.to_owned())
+                    .expect("test receiver remains open");
                 if answer == "wait for cancellation" {
                     return Ok(());
                 }
@@ -2800,6 +2804,10 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     let response = String::from_utf8(response)?;
     assert!(response.starts_with("HTTP/1.1 408"), "{response}");
     assert!(response.contains("\"code\":\"cancelled\""));
+    assert_eq!(
+        provider_closed_rx.recv_timeout(std::time::Duration::from_secs(3))?,
+        "wait for stateless cancellation"
+    );
     let (status, idle_cancel) = request(
         "POST",
         &format!("/v1/turns/{request_id}/cancel"),
@@ -2832,7 +2840,65 @@ fn local_api_requires_auth_and_runs_session_turns() -> Result<(), Box<dyn std::e
     )?;
     assert_eq!(status, 409);
     assert!(duplicate_session_turn.contains("\"code\":\"session_busy\""));
-    drop(client);
+    let (status, second_active) = request("POST", "/v1/sessions", Some(token), None)?;
+    assert_eq!(status, 200);
+    let second_active_id = json_string_field(&second_active, "id").ok_or("missing session id")?;
+    let second_body = serde_json::to_vec(&serde_json::json!({"text":"second active session"}))?;
+    let mut second_client = TcpStream::connect(&address)?;
+    write!(
+        second_client,
+        "POST /v1/sessions/{second_active_id}/turns HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        second_body.len()
+    )?;
+    second_client.write_all(&second_body)?;
+    second_client.flush()?;
+    let cancellation_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut second_cancelled = false;
+    while std::time::Instant::now() < cancellation_deadline {
+        let (status, body) = request(
+            "POST",
+            &format!("/v1/sessions/{second_active_id}/cancel"),
+            Some(token),
+            None,
+        )?;
+        if status == 200 {
+            second_cancelled = true;
+            assert!(body.contains("\"cancel_requested\":true"));
+            break;
+        }
+        assert_eq!(status, 409);
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        second_cancelled,
+        "second session turn did not become cancellable"
+    );
+    second_client.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    let mut second_response = Vec::new();
+    second_client.read_to_end(&mut second_response)?;
+    assert!(String::from_utf8(second_response)?.starts_with("HTTP/1.1 408"));
+    assert!(
+        provider_closed_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "canceling session B closed the provider request for session A"
+    );
+    let (status, first_cancelled) = request(
+        "POST",
+        &format!("/v1/sessions/{cancel_id}/cancel"),
+        Some(token),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    assert!(first_cancelled.contains("\"cancel_requested\":true"));
+    client.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    let mut first_response = Vec::new();
+    client.read_to_end(&mut first_response)?;
+    assert!(String::from_utf8(first_response)?.starts_with("HTTP/1.1 408"));
+    assert_eq!(
+        provider_closed_rx.recv_timeout(std::time::Duration::from_secs(3))?,
+        "wait for cancellation"
+    );
     let mut cancelled_session = None;
     for _ in 0..60 {
         if let Ok((200, body)) = request(
